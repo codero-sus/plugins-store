@@ -1,0 +1,95 @@
+"""Static security checks on the GitHub Actions workflow and repo self-check."""
+
+import unittest
+from pymcbot_testutils import REPO_ROOT, TOOLS_DIR  # noqa: F401  (fixes sys.path)
+
+WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "pymc-bot-check.yml"
+
+CHECKOUT_SHA = "11d5960a326750d5838078e36cf38b85af677262"
+SETUP_PYTHON_SHA = "a26af69be951a213d495a4c3e4e4022e16d87065"
+
+
+class WorkflowSecurityTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.text = WORKFLOW_PATH.read_text(encoding="utf-8")
+
+    def test_workflow_file_exists(self):
+        self.assertTrue(WORKFLOW_PATH.exists())
+
+    def test_actions_pinned_by_full_commit_sha(self):
+        self.assertIn(f"actions/checkout@{CHECKOUT_SHA}", self.text)
+        self.assertIn(f"actions/setup-python@{SETUP_PYTHON_SHA}", self.text)
+
+    def test_read_only_permissions(self):
+        self.assertIn("permissions:", self.text)
+        self.assertRegex(self.text,
+                         r"permissions:\s*\n\s*contents:\s*read")
+
+    def test_triggers_on_pull_request_target(self):
+        self.assertIn("pull_request_target", self.text)
+
+    def test_checkout_uses_base_sha_only(self):
+        self.assertIn("ref: ${{ github.event.pull_request.base.sha }}",
+                      self.text)
+        self.assertNotIn(
+            "ref: ${{ github.event.pull_request.head.sha }}", self.text)
+
+    def test_credentials_not_persisted(self):
+        self.assertIn("persist-credentials: false", self.text)
+
+    def test_pr_head_fetched_as_git_objects_only(self):
+        self.assertIn('PR_NUMBER=\'${{ github.event.pull_request.number }}\'',
+                      self.text)
+        self.assertIn('+refs/pull/${PR_NUMBER}/head:refs/remotes/pr-head',
+                      self.text)
+        self.assertIn("git rev-parse", self.text)
+        # The fetched head must equal the event's head SHA (fail closed).
+        self.assertIn('!= "$HEAD_SHA"', self.text)
+        # No checkout of the fetched ref anywhere.
+        self.assertNotIn("git checkout refs/remotes/pr-head", self.text)
+
+    def test_head_and_base_shas_validated(self):
+        self.assertIn('[[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]', self.text)
+        self.assertIn('[[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]]', self.text)
+
+    def test_secret_used_via_env_only_once(self):
+        self.assertEqual(
+            self.text.count("${{ secrets.VIRUSTOTAL_API_KEY }}"), 1)
+        self.assertIn("VIRUSTOTAL_API_KEY: "
+                      "${{ secrets.VIRUSTOTAL_API_KEY }}", self.text)
+
+    def test_tool_scripts_invoked_from_base_checkout(self):
+        self.assertIn("pymc-bot/tools/validate.py", self.text)
+        self.assertIn("pymc-bot/tools/clamav_scan.py", self.text)
+        self.assertIn("pymc-bot/tools/virustotal_scan.py", self.text)
+        self.assertIn("--mode git-tree", self.text)
+
+    def test_steps_gated_on_pymc_bot_changes(self):
+        self.assertGreaterEqual(
+            self.text.count("steps.changes.outputs.count != '0'"), 4)
+
+    def test_pass_through_for_other_prs(self):
+        self.assertIn("does not touch pymc-bot/", self.text)
+
+    def test_concurrency_cancels_superseded_runs(self):
+        self.assertIn("cancel-in-progress: true", self.text)
+
+
+class RepositorySelfCheckTest(unittest.TestCase):
+    def test_current_repo_pymc_bot_tree_is_valid(self):
+        import validate as validate_module
+        code, report, out = run_main_quiet(validate_module, [
+            "--mode", "local-dir", "--dir", str(REPO_ROOT)])
+        self.assertEqual(code, 0, out)
+        self.assertIsNotNone(report)
+        self.assertTrue(report["ok"], out)
+
+
+def run_main_quiet(module, argv):
+    from pymcbot_testutils import run_main
+    return run_main(module, argv)
+
+
+if __name__ == "__main__":
+    unittest.main()
