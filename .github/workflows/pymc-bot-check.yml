@@ -124,13 +124,8 @@ jobs:
             --skip-freshclam --database /var/lib/clamav)" || rc=$?
           printf '%s\n' "$output"
           if [ "$rc" -ne 0 ]; then
-            printf '%s\n' "$output" | python3 -c 'import json, sys
-try:
-    report = json.load(sys.stdin)
-    for error in report.get("errors", []):
-        print("::error::" + str(error)[:200])
-except Exception:
-    pass' || true
+            printf '%s\n' "$output" | jq -r '.errors[]? | "::error::" + (.[0:160])' || true
+            printf '%s\n' "$output" | jq -r '.detections[]? | "::error::" + ((.file // "?") + " flagged " + (.signature // "?"))' || true
             exit "$rc"
           fi
 
@@ -146,12 +141,6 @@ except Exception:
             --changed /tmp/pymc-bot-changed.json)" || rc=$?
           printf '%s\n' "$output"
           if [ "$rc" -ne 0 ]; then
-            printf '%s\n' "$output" | python3 -c 'import json, sys
-try:
-    report = json.load(sys.stdin)
-    for error in report.get("errors", []):
-        print("::error::" + str(error)[:200])
-except Exception:
-    pass' || true
+            printf '%s\n' "$output" | jq -r '.errors[]? | "::error::" + (.[0:160])' || true
             exit "$rc"
           fi

@@ -213,10 +213,13 @@ required check would leave unmatched PRs mergeable forever):
 2. Enable **Require status checks to pass before merging**, and add:
 
    ```
-   pymc-bot plugin checks / pymc-bot-check
+   pymc-bot plugin checks / pymc-bot format validation & antivirus checks
    ```
 
    (the workflow name `/` job name as it appears on the PR Checks page).
+   The underlying required-check *context* is the job name
+   `pymc-bot format validation & antivirus checks` — use exactly that
+   string when configuring via the REST API.
 3. Recommended companions: **Require a pull request before merging**
    (≥1 approval), **block force pushes and deletions**, and optionally a
    `CODEOWNERS` entry such as `pymc-bot/ @codero-sus` so submissions need
