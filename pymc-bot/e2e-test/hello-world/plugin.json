@@ -1,0 +1,17 @@
+{
+  "id": "hello-world",
+  "name": "Hello World (E2E Fixture)",
+  "description": "Harmless end-to-end fixture used to exercise the pymc-bot validation and antivirus workflow. Not a real plugin and not intended to be merged.",
+  "version": "0.1.0",
+  "publisher": "e2e-test",
+  "license": "MIT",
+  "artifact": "hello-world.py.pymcbot",
+  "sha256": "06cc14dde73fd2724e209cc852be8f454cd3092f5831de53145860ad4213b837",
+  "dependencies": [
+    {
+      "type": "application",
+      "id": "pymc-bot",
+      "version": ">=1.0.0"
+    }
+  ]
+}
