@@ -138,15 +138,16 @@ otherwise it exits successfully without scanning anything.
 
 | Step | What it does |
 | ---- | ------------ |
-| Test suite | Runs the `unittest` suite in `pymc-bot/tests/` (harmless fixtures, mocked VirusTotal). |
+| Test suite | Runs the `unittest` suite in `pymc-bot/tests/` (harmless fixtures, mocked ClamAV/YARA/VirusTotal). |
 | Format validation | Validates the **entire `pymc-bot/` tree at the PR head** (not just changed files). |
-| ClamAV | Updates signatures with `freshclam` (must succeed — no stale signatures), then scans **all changed `pymc-bot/` files plus every decoded string inside changed `.pymcbot` artifacts** with `--alert-encrypted` and hard bounds (`--max-scantime`, `--max-filesize`, `--max-files`, `--max-recursion`, step-level timeouts, file-count and byte caps). |
+| ClamAV | Updates signatures with `freshclam` (must succeed — no stale signatures; the auto-started `clamav-freshclam` daemon is stopped first so it cannot lock the log), then scans **all changed `pymc-bot/` files plus every decoded string inside changed `.pymcbot` artifacts** with `--alert-encrypted` and hard bounds (`--max-scantime`, `--max-filesize`, `--max-files`, `--max-recursion`, step-level timeouts, file-count and byte caps). |
+| YARA | Downloads the quality-filtered **YARA-Forge `core`** community rules pack (pinned to the immutable release tag `20261129` of `YARAHQ/yara-forge`; bump the pin deliberately, with review) and scans the same staged raw files and decoded `.pymcbot` strings offline, with a `yara --timeout` bound. Catches obfuscated scripts, webshells, and malware-family patterns that signature AV misses. **Any rule match is a blocking detection** — there is deliberately no rule allowlisting, so a false positive is resolved by maintainer review, never by silence. |
 | VirusTotal | For each changed `.pymcbot` artifact **and each decoded source string inside it**: query by SHA-256 first; if unknown (or no engine verdict yet), upload and poll until the analysis completes. |
 
-Fail-closed rule: any detection, missing API key, authentication error,
-quota/rate limit, unexpected response, network error, timeout, or an
-analysis that does not complete in time **fails the check**. Nothing is
-silently skipped.
+Fail-closed rule: any detection (ClamAV or YARA), missing API key,
+authentication error, quota/rate limit, unexpected response, network
+error, missing/invalid YARA rules, timeout, or an analysis that does not
+complete in time **fails the check**. Nothing is silently skipped.
 
 ### Security model
 
@@ -241,10 +242,13 @@ python3 pymc-bot/tools/validate.py --mode git-tree --repo . --ref <sha>
 # ClamAV scan (freshclam + clamscan must be installed)
 python3 pymc-bot/tools/clamav_scan.py --mode local-dir --dir .
 
+# YARA scan (yara must be installed; point --rules-dir at YARA-Forge rules)
+python3 pymc-bot/tools/yara_scan.py --mode local-dir --dir . --rules-dir /tmp/yara-rules
+
 # VirusTotal check
 VIRUSTOTAL_API_KEY=… python3 pymc-bot/tools/virustotal_scan.py --mode local-dir --dir .
 
-# Test suite (no dependencies; mocked ClamAV/VirusTotal)
+# Test suite (no dependencies; mocked ClamAV/YARA/VirusTotal)
 python3 -m unittest discover -s pymc-bot/tests -v
 ```
 
