@@ -89,24 +89,69 @@ jobs:
       - name: Update ClamAV signatures (fail closed on failure)
         if: ${{ steps.changes.outputs.count != '0' }}
         run: |
-          set -euo pipefail
-          sudo freshclam --stdout
+          set -uo pipefail
+          # Debian's shipped config contains an "Example" directive that makes
+          # freshclam exit 2 until it is removed; ensure a usable config exists.
+          if [ ! -f /etc/clamav/freshclam.conf ] && [ -f /etc/clamav/freshclam.conf.sample ]; then
+            sudo install -m 644 /etc/clamav/freshclam.conf.sample /etc/clamav/freshclam.conf
+          fi
+          sudo sed -i 's/^[[:space:]]*Example[[:space:]]*$/# Example/' /etc/clamav/freshclam.conf || true
+          ok=""
+          for attempt in 1 2 3; do
+            if sudo freshclam --stdout 2>&1 | tee /tmp/freshclam.log; then
+              ok="yes"
+              break
+            fi
+            echo "::warning::freshclam signature update attempt ${attempt}/3 failed"
+            sleep 10
+          done
+          if [ -z "$ok" ]; then
+            echo "::error::freshclam could not update the signature database; failing closed. Last output:"
+            tail -5 /tmp/freshclam.log | cut -c1-160 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            exit 1
+          fi
 
       - name: ClamAV scan of changed pymc-bot/ files and decoded .pymcbot sources
         if: ${{ steps.changes.outputs.count != '0' }}
         run: |
-          set -euo pipefail
-          python3 pymc-bot/tools/clamav_scan.py \
+          set -uo pipefail
+          rc=0
+          output="$(python3 pymc-bot/tools/clamav_scan.py \
             --mode git-tree --repo . --ref "${{ steps.changes.outputs.head_sha }}" \
             --changed /tmp/pymc-bot-changed.json \
-            --skip-freshclam --database /var/lib/clamav
+            --skip-freshclam --database /var/lib/clamav)" || rc=$?
+          printf '%s\n' "$output"
+          if [ "$rc" -ne 0 ]; then
+            printf '%s\n' "$output" | python3 -c 'import json, sys
+try:
+    report = json.load(sys.stdin)
+    for error in report.get("errors", []):
+        print("::error::" + str(error)[:200])
+except Exception:
+    pass' || true
+            exit "$rc"
+          fi
 
       - name: VirusTotal check of changed plugin artifacts and decoded sources
         if: ${{ steps.changes.outputs.count != '0' }}
         env:
           VIRUSTOTAL_API_KEY: ${{ secrets.VIRUSTOTAL_API_KEY }}
         run: |
-          set -euo pipefail
-          python3 pymc-bot/tools/virustotal_scan.py \
+          set -uo pipefail
+          rc=0
+          output="$(python3 pymc-bot/tools/virustotal_scan.py \
             --mode git-tree --repo . --ref "${{ steps.changes.outputs.head_sha }}" \
-            --changed /tmp/pymc-bot-changed.json
+            --changed /tmp/pymc-bot-changed.json)" || rc=$?
+          printf '%s\n' "$output"
+          if [ "$rc" -ne 0 ]; then
+            printf '%s\n' "$output" | python3 -c 'import json, sys
+try:
+    report = json.load(sys.stdin)
+    for error in report.get("errors", []):
+        print("::error::" + str(error)[:200])
+except Exception:
+    pass' || true
+            exit "$rc"
+          fi
