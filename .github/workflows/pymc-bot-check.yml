@@ -3,16 +3,22 @@
 # Other directories are never validated or scanned, and pull requests that
 # do not touch pymc-bot/ pass this job unchanged and unblocked.
 #
-# Security model (pull_request_target, executed with repository secrets):
+# 100% local security pipeline: format validation, ClamAV with current
+# signatures, YARA community rules, and AST-based behavioral analysis of
+# plugin source. Nothing is ever uploaded to any external service, and
+# no repository secrets are involved at all.
+#
+# Security model (pull_request_target even without secrets):
 # - Only trusted base-branch code runs. The job checks out the base commit
-#   (which contains the tooling) and NEVER checks out the PR head.
+#   (which contains the tooling) and NEVER checks out the PR head, so PR
+#   authors cannot weaken or bypass the checks by editing the workflow.
 # - The exact PR head is fetched as Git objects and read with
 #   `git ls-tree` / `git cat-file` as inert data: PR content is never
 #   executed, installed, or written to a working tree.
 # - The job runs with read-only permissions, actions are pinned by full
 #   commit SHA, and the fetched head SHA must match the event's head SHA.
-# - Any failure (format violation, detection, missing key, API error,
-#   timeout, quota) fails the job: every check fails closed.
+# - Any failure (format violation, any detection, missing rules, timeout)
+#   fails the job: every check fails closed.
 
 name: pymc-bot plugin checks
 
@@ -123,21 +129,47 @@ jobs:
         if: ${{ steps.changes.outputs.count != '0' }}
         run: |
           set -uo pipefail
-          mkdir -p /tmp/yara-rules
-          # YARA-Forge "core" pack: quality-filtered community rules with a
-          # low false-positive profile. Pinned to the immutable release tag
-          # 20261129 (release commit c6f27c4c2f767758efc7f6dfa6eb1fac9bc0127a,
-          # YARAHQ/yara-forge). Bump the tag deliberately, with review.
-          curl --fail --silent --show-error --max-time 180 --retry 2 --location \
-            -o /tmp/yara-forge-core.zip \
-            "https://github.com/YARAHQ/yara-forge/releases/download/20261129/yara-forge-rules-core.zip"
-          python3 -m zipfile -e /tmp/yara-forge-core.zip /tmp/yara-rules/
-          count="$(find /tmp/yara-rules -type f \( -name '*.yar' -o -name '*.yara' \) | wc -l)"
-          if [ "$count" -eq 0 ]; then
-            echo "::error::no .yar/.yara rules found in the YARA-Forge core archive; failing closed"
+          mkdir -p /tmp/yara-rules /tmp/yara-broken
+          # YARA-Forge "extended" pack: broader community coverage than the
+          # core pack (more signatures, acceptable false-positive profile).
+          # Pinned to the immutable release tag 20261129 (release commit
+          # c6f27c4c2f767758efc7f6dfa6eb1fac9bc0127a, YARAHQ/yara-forge).
+          curl --fail --silent --show-error --max-time 240 --retry 2 --location \
+            -o /tmp/yara-forge-extended.zip \
+            "https://github.com/YARAHQ/yara-forge/releases/download/20261129/yara-forge-rules-extended.zip"
+          python3 -m zipfile -e /tmp/yara-forge-extended.zip /tmp/yara-rules/
+          # Neo23x0/signature-base: long-established extra YARA signatures
+          # (webshells, packers, exploit kits). Pinned by full commit SHA.
+          curl --fail --silent --show-error --max-time 240 --retry 2 --location \
+            -o /tmp/signature-base.tar.gz \
+            "https://codeload.github.com/Neo23x0/signature-base/tar.gz/a09dc48ba4078e10d725169e860ef6a7fa598d79"
+          mkdir -p /tmp/signature-base
+          tar -xzf /tmp/signature-base.tar.gz -C /tmp/signature-base \
+            --strip-components=1
+          find /tmp/signature-base -type f \( -name '*.yar' -o -name '*.yara' \) \
+            -exec cp {} /tmp/yara-rules/ \;
+          # Compile-filter: exclude only individual rule files that fail to
+          # compile (module gaps, version quirks) so one incompatible rule
+          # cannot disable the whole pack — while still failing closed if
+          # the surviving set collapses below a floor.
+          total=0; ok=0
+          while IFS= read -r rule; do
+            total=$((total + 1))
+            if yarac "$rule" /tmp/compiled-test.yarc >/dev/null 2>&1; then
+              ok=$((ok + 1))
+            else
+              mv "$rule" /tmp/yara-broken/
+            fi
+          done < <(find /tmp/yara-rules -type f \( -name '*.yar' -o -name '*.yara' \) | sort)
+          echo "yara rule files: ${ok} usable of ${total} total"
+          if [ "$total" -eq 0 ] || [ "$ok" -eq 0 ]; then
+            echo "::error::no usable YARA rules after download/compile; failing closed"
             exit 1
           fi
-          echo "yara rule files: $count"
+          if [ "$ok" -lt 100 ]; then
+            echo "::error::only ${ok} YARA rule files survived compile filtering (floor: 100); failing closed"
+            exit 1
+          fi
 
       - name: YARA scan of changed pymc-bot/ files and decoded .pymcbot sources
         if: ${{ steps.changes.outputs.count != '0' }}
@@ -172,18 +204,18 @@ jobs:
             exit "$rc"
           fi
 
-      - name: VirusTotal check of changed plugin artifacts and decoded sources
+      - name: Behavioral analysis of plugin source (local AST, fail closed)
         if: ${{ steps.changes.outputs.count != '0' }}
-        env:
-          VIRUSTOTAL_API_KEY: ${{ secrets.VIRUSTOTAL_API_KEY }}
         run: |
           set -uo pipefail
           rc=0
-          output="$(python3 pymc-bot/tools/virustotal_scan.py \
+          output="$(python3 pymc-bot/tools/behavior_scan.py \
             --mode git-tree --repo . --ref "${{ steps.changes.outputs.head_sha }}" \
-            --changed /tmp/pymc-bot-changed.json)" || rc=$?
+            --changed /tmp/pymc-bot-changed.json \
+            --min-severity MEDIUM)" || rc=$?
           printf '%s\n' "$output"
           if [ "$rc" -ne 0 ]; then
             printf '%s\n' "$output" | jq -r '.errors[]? | "::error::" + (.[0:160])' || true
+            printf '%s\n' "$output" | jq -r '.hits[]? | "::error::behavior " + .rule + " (" + .severity + ") in " + .file' || true
             exit "$rc"
           fi

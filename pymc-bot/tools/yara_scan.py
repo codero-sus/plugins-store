@@ -5,8 +5,9 @@ Like the ClamAV scanner, every selected file is copied into a private
 staging directory as inert bytes (never executed), and ``.pymcbot``
 artifacts are JSON-decoded so every string value inside them is scanned
 as well.  ``yara`` then runs over the staging directory with the rule
-sets provided via ``--rules-dir`` (CI downloads the quality-filtered
-YARA-Forge ``core`` pack pinned to an immutable release tag) and hard
+sets provided via ``--rules-dir`` (CI downloads the YARA-Forge
+``extended`` pack plus ``Neo23x0/signature-base``, both pinned to
+immutable tags/commits) and hard
 bounds: ``yara --timeout`` aborts scanning after N seconds and the
 process is additionally bounded by the Python-side timeout.
 
