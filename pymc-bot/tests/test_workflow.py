@@ -7,6 +7,8 @@ WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "pymc-bot-check.yml"
 
 CHECKOUT_SHA = "11d5960a326750d5838078e36cf38b85af677262"
 SETUP_PYTHON_SHA = "a26af69be951a213d495a4c3e4e4022e16d87065"
+YARA_FORGE_TAG = "20261129"
+SIGNATURE_BASE_SHA = "a09dc48ba4078e10d725169e860ef6a7fa598d79"
 
 
 class WorkflowSecurityTest(unittest.TestCase):
@@ -28,6 +30,7 @@ class WorkflowSecurityTest(unittest.TestCase):
 
     def test_triggers_on_pull_request_target(self):
         self.assertIn("pull_request_target", self.text)
+        self.assertIn("ready_for_review", self.text)
 
     def test_checkout_uses_base_sha_only(self):
         self.assertIn("ref: ${{ github.event.pull_request.base.sha }}",
@@ -53,21 +56,38 @@ class WorkflowSecurityTest(unittest.TestCase):
         self.assertIn('[[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]', self.text)
         self.assertIn('[[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]]', self.text)
 
-    def test_secret_used_via_env_only_once(self):
-        self.assertEqual(
-            self.text.count("${{ secrets.VIRUSTOTAL_API_KEY }}"), 1)
-        self.assertIn("VIRUSTOTAL_API_KEY: "
-                      "${{ secrets.VIRUSTOTAL_API_KEY }}", self.text)
+    def test_no_repository_secrets_used_anywhere(self):
+        # The pipeline is 100% local: nothing may reference secrets, and
+        # nothing may upload to third-party services.
+        self.assertNotIn("secrets.", self.text)
+        self.assertNotIn("virustotal", self.text.lower())
+        self.assertNotIn("VIRUSTOTAL", self.text)
 
     def test_tool_scripts_invoked_from_base_checkout(self):
         self.assertIn("pymc-bot/tools/validate.py", self.text)
         self.assertIn("pymc-bot/tools/clamav_scan.py", self.text)
-        self.assertIn("pymc-bot/tools/virustotal_scan.py", self.text)
+        self.assertIn("pymc-bot/tools/yara_scan.py", self.text)
+        self.assertIn("pymc-bot/tools/behavior_scan.py", self.text)
         self.assertIn("--mode git-tree", self.text)
+
+    def test_signature_sources_pinned(self):
+        # YARA-Forge extended pack pinned to the immutable release tag.
+        self.assertIn("yara-forge-rules-extended.zip", self.text)
+        self.assertIn(f"releases/download/{YARA_FORGE_TAG}/", self.text)
+        self.assertIn("c6f27c4c2f767758efc7f6dfa6eb1fac9bc0127a", self.text)
+        # signature-base pinned by full commit SHA via codeload tarball.
+        self.assertIn(
+            f"codeload.github.com/Neo23x0/signature-base/tar.gz/"
+            f"{SIGNATURE_BASE_SHA}", self.text)
+
+    def test_yara_compile_filter_fails_closed(self):
+        self.assertIn("yarac", self.text)
+        self.assertIn("-lt 100", self.text)
+        self.assertIn("no usable YARA rules", self.text)
 
     def test_steps_gated_on_pymc_bot_changes(self):
         self.assertGreaterEqual(
-            self.text.count("steps.changes.outputs.count != '0'"), 4)
+            self.text.count("steps.changes.outputs.count != '0'"), 5)
 
     def test_pass_through_for_other_prs(self):
         self.assertIn("does not touch pymc-bot/", self.text)
@@ -79,16 +99,32 @@ class WorkflowSecurityTest(unittest.TestCase):
 class RepositorySelfCheckTest(unittest.TestCase):
     def test_current_repo_pymc_bot_tree_is_valid(self):
         import validate as validate_module
-        code, report, out = run_main_quiet(validate_module, [
+        from pymcbot_testutils import run_main
+        code, report, out = run_main(validate_module, [
             "--mode", "local-dir", "--dir", str(REPO_ROOT)])
         self.assertEqual(code, 0, out)
         self.assertIsNotNone(report)
         self.assertTrue(report["ok"], out)
 
+    def test_virustotal_scanner_is_gone(self):
+        self.assertFalse((REPO_ROOT / "pymc-bot" / "tools"
+                          / "virustotal_scan.py").exists())
+        self.assertFalse((REPO_ROOT / "pymc-bot" / "tests"
+                          / "test_virustotal.py").exists())
 
-def run_main_quiet(module, argv):
-    from pymcbot_testutils import run_main
-    return run_main(module, argv)
+    def test_no_source_references_virustotal(self):
+        tools = REPO_ROOT / "pymc-bot" / "tools"
+        tests = REPO_ROOT / "pymc-bot" / "tests"
+        for directory in (tools, tests):
+            for path in directory.glob("*.py"):
+                if path.name == "test_workflow.py":
+                    # This file must name the removed paths to assert
+                    # their absence; skip its own content.
+                    continue
+                body = path.read_text(encoding="utf-8").lower()
+                self.assertNotIn(
+                    "virustotal", body,
+                    f"{path} still references VirusTotal")
 
 
 if __name__ == "__main__":

@@ -6,7 +6,8 @@ applies exclusively to `pymc-bot/` — no other application directory in
 this repository has any requirements imposed by it, and pull requests
 that do not touch `pymc-bot/` are **not blocked** by its checks.
 
-> **A clean scan does not prove safety.** ClamAV and VirusTotal catch
+> **A clean scan does not prove safety.** ClamAV, YARA, and the
+> behavioral analyzer catch
 > known malware and generic heuristics; they cannot guarantee that plugin
 > code is safe, honest, or bug-free. Review plugin submissions manually
 > before trusting them.
@@ -138,83 +139,57 @@ otherwise it exits successfully without scanning anything.
 
 | Step | What it does |
 | ---- | ------------ |
-| Test suite | Runs the `unittest` suite in `pymc-bot/tests/` (harmless fixtures, mocked ClamAV/YARA/VirusTotal). |
+| Test suite | Runs the `unittest` suite in `pymc-bot/tests/` (harmless fixtures, mocked ClamAV/YARA). |
 | Format validation | Validates the **entire `pymc-bot/` tree at the PR head** (not just changed files). |
 | ClamAV | Updates signatures with `freshclam` (must succeed — no stale signatures; the auto-started `clamav-freshclam` daemon is stopped first so it cannot lock the log), then scans **all changed `pymc-bot/` files plus every decoded string inside changed `.pymcbot` artifacts** with `--alert-encrypted` and hard bounds (`--max-scantime`, `--max-filesize`, `--max-files`, `--max-recursion`, step-level timeouts, file-count and byte caps). |
-| YARA | Downloads the quality-filtered **YARA-Forge `core`** community rules pack (pinned to the immutable release tag `20261129` of `YARAHQ/yara-forge`; bump the pin deliberately, with review) and scans the same staged raw files and decoded `.pymcbot` strings offline, with a `yara --timeout` bound. Catches obfuscated scripts, webshells, and malware-family patterns that signature AV misses. **Any rule match is a blocking detection** — there is deliberately no rule allowlisting, so a false positive is resolved by maintainer review, never by silence. |
-| VirusTotal | For each changed `.pymcbot` artifact **and each decoded source string inside it**: query by SHA-256 first; if unknown (or no engine verdict yet), upload and poll until the analysis completes. |
+| YARA | Downloads two pinned community rule sets — the **YARA-Forge `extended`** pack (release tag `20261129` of `YARAHQ/yara-forge`; release commit recorded in the workflow) plus **`Neo23x0/signature-base`** (pinned by full commit SHA) — compile-filters them with `yarac` (individual files that fail to compile are excluded; the run **fails closed** if fewer than 100 rule files survive or none download), and scans the same staged raw files and decoded `.pymcbot` strings offline with a `yara --timeout` bound. Catches obfuscated scripts, webshells, packers, exploit kits, and malware-family patterns that signature AV misses. **Any rule match is a blocking detection** — there is deliberately no rule allowlisting, so a false positive is resolved by maintainer review, never by silence. |
+| Behavior | **AST-based behavioral analysis** (`pymc-bot/tools/behavior_scan.py`) of every decoded source string: parses it with Python's `ast` module (never executes it) and flags process execution (`os.system`, `subprocess`, `pty`), dynamic code (`eval`/`exec`/`compile`/`__import__`/`importlib`), outbound networking (raw sockets, `urllib`, `requests`, `httpx`, FTP/Telnet/SSH clients, DNS resolution), unsafe deserialization (`pickle`/`marshal`), deobfuscation chains (`base64`→`exec`, `chr()` built strings, `getattr(__builtins__, …)`), destructive file operations (`shutil.rmtree`, mass deletion), credential/identity access (`os.environ`, keychains, `.ssh`/`.aws` files), and literal patterns in any language (download-pipe-shell one-liners, PowerShell `-enc`, raw-IP endpoints, tunneling tools). MEDIUM+ severity **blocks** by default (`--min-severity` tunes it); internal analyzer errors fail closed. |
 
-Fail-closed rule: any detection (ClamAV or YARA), missing API key,
-authentication error, quota/rate limit, unexpected response, network
-error, missing/invalid YARA rules, timeout, or an analysis that does not
-complete in time **fails the check**. Nothing is silently skipped.
+Fail-closed rule: any detection (ClamAV, YARA, or behavioral), any
+missing/invalid rule set, any unexpected scanner output, or any timeout
+**fails the check**. Nothing is silently skipped.
 
-### End-to-end verification (2026-11-29, observed on CI)
+### End-to-end verification (2026-11-29/30, observed on CI)
 
-A harmless JSON fixture PR was used to exercise the pipeline on real
-runners (results from the `pull_request_target` run on the hardened
-workflow): format validation ✅, `freshclam` signature update ✅ (after
-stopping the auto-started `clamav-freshclam` daemon that locks the shared
-log), YARA rules download + scan of raw and decoded content ✅ clean,
-ClamAV scan of raw and decoded content ✅ clean, VirusTotal step
-**failed closed with "missing VirusTotal API key"** because the
-`VIRUSTOTAL_API_KEY` repository secret was not configured — the expected
-fail-closed behavior, with no secret value ever exposed. Pass-through
-was verified separately: a PR touching only files outside `pymc-bot/`
-passed in ~9 s with every scan step skipped.
+Harmless fixture PRs exercised the pipeline on real runners: format
+validation ✅, `freshclam` signature update ✅ (after stopping the
+auto-started `clamav-freshclam` daemon that locks the shared log), YARA
+rules download + scan of raw and decoded content ✅ clean, ClamAV scan of
+raw and decoded content ✅ clean. The VirusTotal step that previously
+failed closed on a missing API key was **removed entirely** in favor of
+fully local analysis. Pass-through was verified separately: a PR touching
+only files outside `pymc-bot/` passed in ~9 s with every scan step
+skipped.
 
 ### Security model
 
-- The workflow uses `pull_request_target` to reach the VirusTotal
-  secret, so it runs **only trusted base-branch code**: it checks out the
-  base commit and *never* checks out the PR head.
+- The workflow uses `pull_request_target` — even though **no repository
+  secrets are involved at all** — so that it always runs **only trusted
+  base-branch code**: it checks out the base commit and *never* checks
+  out the PR head. PR authors therefore cannot weaken or bypass the
+  checks by editing the workflow in their PR.
 - The exact PR head commit is fetched as Git objects (`refs/pull/N/head`)
   and read with `git ls-tree` / `git cat-file` as **inert data**. The
   fetched SHA must equal the event's head SHA or the job fails. PR
   content is never executed, installed, or run.
 - The job has `permissions: contents: read`, actions are pinned by full
-  commit SHA, and `persist-credentials: false` keeps the token out of git
-  config.
-- The `VIRUSTOTAL_API_KEY` secret is passed to exactly one step as an
-  environment variable and is never printed or logged.
+  commit SHA, and `persist-credentials: false` keeps the token out of
+  git config.
 
-### Privacy: what is (and is never) sent to VirusTotal
+### Privacy: nothing ever leaves the runner
 
-**Uploaded/queried:** only the public pull request's `.pymcbot` plugin
-artifacts and the decoded string payloads inside them — content that is
-already public in the PR.
-
-**Never uploaded:** private files, logs, training data, process
-information, environment variables, other repositories, or anything
-outside the changed `pymc-bot/` artifacts. Only files explicitly selected
-for scanning (bounded counts/sizes) are ever considered.
-
-> **VirusTotal retention & sharing disclosure:** content submitted to
-> VirusTotal may be **retained indefinitely and shared publicly** with
-> VirusTotal users, security researchers, and antivirus vendors under
-> VirusTotal's [Terms of Service](https://docs.virustotal.com/docs/terms-of-service).
-> Submitting plugin artifacts and decoded source makes that content
-> broadly available. Hash lookups of content already known to VirusTotal
-> do not re-upload anything. Do not put anything in a plugin you would
-> not want publicly distributed.
+**The entire pipeline is 100% local.** No file, hash, log, or metadata is
+ever uploaded to any external service — there is no VirusTotal (or any
+other) submission step. The only outbound network traffic is the CI
+runner *downloading* scanner engines and pinned rule sets (ClamAV
+signatures via `freshclam`, YARA-Forge and signature-base rules). PR
+content never leaves GitHub's infrastructure.
 
 ## 7. Repository setup (required once)
 
-1. **Create a VirusTotal API key** — request a free API key at
-   <https://developers.virustotal.com/reference/getting-started>.
-2. **Store it as a repository secret:**
-
-   ```sh
-   gh secret set VIRUSTOTAL_API_KEY --repo codero-sus/plugins-store
-   ```
-
-   (or via *Settings → Secrets and variables → Actions → New repository
-   secret*). The key is stored encrypted and masked in logs; the tooling
-   only reads it from the `VIRUSTOTAL_API_KEY` environment variable and
-   never prints it.
-3. Without the secret, any PR that touches `pymc-bot/` **fails** the
-   VirusTotal step (fail closed). PRs that do not touch `pymc-bot/` are
-   unaffected.
+**No secret is needed** — the pipeline is fully local and touches no
+repository secrets. The only required step is making the check mandatory
+(§8 below).
 
 ## 8. Making the check required (branch protection / ruleset)
 
@@ -241,8 +216,9 @@ required check would leave unmatched PRs mergeable forever):
    an owner review.
 
 With this in place: PRs touching `pymc-bot/` must pass validation,
-ClamAV, and VirusTotal; PRs touching only other directories still run the
-workflow but pass immediately (nothing is scanned, no secret is touched).
+ClamAV, YARA, and behavioral analysis; PRs touching only other
+directories still run the workflow but pass immediately (nothing is
+scanned).
 
 ## 9. Running the tools locally
 
@@ -259,10 +235,10 @@ python3 pymc-bot/tools/clamav_scan.py --mode local-dir --dir .
 # YARA scan (yara must be installed; point --rules-dir at YARA-Forge rules)
 python3 pymc-bot/tools/yara_scan.py --mode local-dir --dir . --rules-dir /tmp/yara-rules
 
-# VirusTotal check
-VIRUSTOTAL_API_KEY=… python3 pymc-bot/tools/virustotal_scan.py --mode local-dir --dir .
+# Behavioral analysis (pure stdlib; fully offline)
+python3 pymc-bot/tools/behavior_scan.py --mode local-dir --dir .
 
-# Test suite (no dependencies; mocked ClamAV/YARA/VirusTotal)
+# Test suite (no dependencies; mocked ClamAV/YARA)
 python3 -m unittest discover -s pymc-bot/tests -v
 ```
 

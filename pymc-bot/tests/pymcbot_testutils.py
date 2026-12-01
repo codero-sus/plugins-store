@@ -1,8 +1,9 @@
 """Shared helpers for the pymc-bot tool test suite (zero dependencies).
 
 Tests are harmless by construction: they contain no real malware, no
-EICAR strings, and no network access.  ClamAV and VirusTotal behaviour is
-exercised through fake executables and fake HTTP transports.
+EICAR strings, and no network access.  ClamAV and YARA behaviour is
+exercised through fake executables; the behavioral analyzer runs on
+inert source-pattern fixtures only.
 """
 
 import hashlib
