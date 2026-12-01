@@ -18,7 +18,7 @@ name: pymc-bot plugin checks
 
 on:
   pull_request_target:
-    types: [opened, synchronize, reopened]
+    types: [opened, synchronize, reopened, ready_for_review]
 
 permissions:
   contents: read
@@ -79,17 +79,23 @@ jobs:
         if: ${{ steps.changes.outputs.count != '0' }}
         run: python3 pymc-bot/tools/validate.py --mode git-tree --repo . --ref "${{ steps.changes.outputs.head_sha }}"
 
-      - name: Install ClamAV
+      - name: Install ClamAV and YARA
         if: ${{ steps.changes.outputs.count != '0' }}
         run: |
           set -euo pipefail
           sudo apt-get update -q
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -yq --no-install-recommends clamav
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -yq --no-install-recommends clamav yara
 
       - name: Update ClamAV signatures (fail closed on failure)
         if: ${{ steps.changes.outputs.count != '0' }}
         run: |
           set -uo pipefail
+          # apt installing clamav auto-starts the clamav-freshclam daemon,
+          # which locks /var/log/clamav/freshclam.log and makes any manual
+          # freshclam run die instantly ("Failed to lock the log file").
+          # Stop the daemon and use a dedicated log file for this run.
+          sudo systemctl stop clamav-freshclam 2>/dev/null || true
+          sudo systemctl disable clamav-freshclam 2>/dev/null || true
           # Debian's shipped config contains an "Example" directive that makes
           # freshclam exit 2 until it is removed; ensure a usable config exists.
           if [ ! -f /etc/clamav/freshclam.conf ] && [ -f /etc/clamav/freshclam.conf.sample ]; then
@@ -98,7 +104,7 @@ jobs:
           sudo sed -i 's/^[[:space:]]*Example[[:space:]]*$/# Example/' /etc/clamav/freshclam.conf || true
           ok=""
           for attempt in 1 2 3; do
-            if sudo freshclam --stdout 2>&1 | tee /tmp/freshclam.log; then
+            if sudo freshclam --stdout --log=/tmp/freshclam-cli.log 2>&1 | tee /tmp/freshclam.log; then
               ok="yes"
               break
             fi
@@ -111,6 +117,43 @@ jobs:
               echo "::error::$line"
             done
             exit 1
+          fi
+
+      - name: Download pinned YARA community rules (fail closed)
+        if: ${{ steps.changes.outputs.count != '0' }}
+        run: |
+          set -uo pipefail
+          mkdir -p /tmp/yara-rules
+          # YARA-Forge "core" pack: quality-filtered community rules with a
+          # low false-positive profile. Pinned to the immutable release tag
+          # 20261129 (release commit c6f27c4c2f767758efc7f6dfa6eb1fac9bc0127a,
+          # YARAHQ/yara-forge). Bump the tag deliberately, with review.
+          curl --fail --silent --show-error --max-time 180 --retry 2 --location \
+            -o /tmp/yara-forge-core.zip \
+            "https://github.com/YARAHQ/yara-forge/releases/download/20261129/yara-forge-rules-core.zip"
+          python3 -m zipfile -e /tmp/yara-forge-core.zip /tmp/yara-rules/
+          count="$(find /tmp/yara-rules -type f \( -name '*.yar' -o -name '*.yara' \) | wc -l)"
+          if [ "$count" -eq 0 ]; then
+            echo "::error::no .yar/.yara rules found in the YARA-Forge core archive; failing closed"
+            exit 1
+          fi
+          echo "yara rule files: $count"
+
+      - name: YARA scan of changed pymc-bot/ files and decoded .pymcbot sources
+        if: ${{ steps.changes.outputs.count != '0' }}
+        run: |
+          set -uo pipefail
+          rc=0
+          output="$(python3 pymc-bot/tools/yara_scan.py \
+            --mode git-tree --repo . --ref "${{ steps.changes.outputs.head_sha }}" \
+            --changed /tmp/pymc-bot-changed.json \
+            --rules-dir /tmp/yara-rules \
+            --scan-timeout 300)" || rc=$?
+          printf '%s\n' "$output"
+          if [ "$rc" -ne 0 ]; then
+            printf '%s\n' "$output" | jq -r '.errors[]? | "::error::" + (.[0:160])' || true
+            printf '%s\n' "$output" | jq -r '.matches[]? | "::error::YARA match " + .rule + " in " + .file' || true
+            exit "$rc"
           fi
 
       - name: ClamAV scan of changed pymc-bot/ files and decoded .pymcbot sources
