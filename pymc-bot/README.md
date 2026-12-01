@@ -149,6 +149,20 @@ authentication error, quota/rate limit, unexpected response, network
 error, missing/invalid YARA rules, timeout, or an analysis that does not
 complete in time **fails the check**. Nothing is silently skipped.
 
+### End-to-end verification (2026-11-29, observed on CI)
+
+A harmless JSON fixture PR was used to exercise the pipeline on real
+runners (results from the `pull_request_target` run on the hardened
+workflow): format validation ✅, `freshclam` signature update ✅ (after
+stopping the auto-started `clamav-freshclam` daemon that locks the shared
+log), YARA rules download + scan of raw and decoded content ✅ clean,
+ClamAV scan of raw and decoded content ✅ clean, VirusTotal step
+**failed closed with "missing VirusTotal API key"** because the
+`VIRUSTOTAL_API_KEY` repository secret was not configured — the expected
+fail-closed behavior, with no secret value ever exposed. Pass-through
+was verified separately: a PR touching only files outside `pymc-bot/`
+passed in ~9 s with every scan step skipped.
+
 ### Security model
 
 - The workflow uses `pull_request_target` to reach the VirusTotal
