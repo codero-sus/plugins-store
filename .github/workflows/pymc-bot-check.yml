@@ -1,0 +1,112 @@
+# Checks plugin submissions under pymc-bot/ ONLY.
+#
+# Other directories are never validated or scanned, and pull requests that
+# do not touch pymc-bot/ pass this job unchanged and unblocked.
+#
+# Security model (pull_request_target, executed with repository secrets):
+# - Only trusted base-branch code runs. The job checks out the base commit
+#   (which contains the tooling) and NEVER checks out the PR head.
+# - The exact PR head is fetched as Git objects and read with
+#   `git ls-tree` / `git cat-file` as inert data: PR content is never
+#   executed, installed, or written to a working tree.
+# - The job runs with read-only permissions, actions are pinned by full
+#   commit SHA, and the fetched head SHA must match the event's head SHA.
+# - Any failure (format violation, detection, missing key, API error,
+#   timeout, quota) fails the job: every check fails closed.
+
+name: pymc-bot plugin checks
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pymc-bot-check-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  pymc-bot-check:
+    name: pymc-bot format validation & antivirus checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out trusted base branch (tooling only; never the PR head)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.11'
+
+      - name: Fetch the exact PR head as inert Git objects and list changed pymc-bot/ files
+        id: changes
+        run: |
+          set -euo pipefail
+          HEAD_SHA='${{ github.event.pull_request.head.sha }}'
+          BASE_SHA='${{ github.event.pull_request.base.sha }}'
+          PR_NUMBER='${{ github.event.pull_request.number }}'
+          [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::unexpected head SHA format"; exit 1; }
+          [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::unexpected base SHA format"; exit 1; }
+          git fetch --no-tags --no-recurse-submodules --depth=1 origin \
+            "+refs/pull/${PR_NUMBER}/head:refs/remotes/pr-head"
+          FETCHED="$(git rev-parse 'refs/remotes/pr-head^{commit}')"
+          if [ "$FETCHED" != "$HEAD_SHA" ]; then
+            echo "::error::The PR head changed while this workflow was starting; failing closed. A new run will be triggered for the new head."
+            exit 1
+          fi
+          git diff --name-only -z "$BASE_SHA" "$HEAD_SHA" -- pymc-bot/ > /tmp/pymc-bot-changed.z
+          jq -Rs 'split("\u0000") | map(select(length > 0))' < /tmp/pymc-bot-changed.z > /tmp/pymc-bot-changed.json
+          COUNT="$(jq 'length' < /tmp/pymc-bot-changed.json)"
+          echo "count=$COUNT" >> "$GITHUB_OUTPUT"
+          echo "head_sha=$HEAD_SHA" >> "$GITHUB_OUTPUT"
+          echo "Changed pymc-bot/ files: $COUNT"
+          if [ "$COUNT" -eq 0 ]; then
+            echo "This pull request does not touch pymc-bot/; every pymc-bot check is skipped and this job passes."
+          fi
+
+      - name: Run pymc-bot tool test suite (trusted base-branch code)
+        if: ${{ steps.changes.outputs.count != '0' }}
+        run: python3 -m unittest discover -s pymc-bot/tests -v
+
+      - name: Validate pymc-bot submission format at the PR head
+        if: ${{ steps.changes.outputs.count != '0' }}
+        run: python3 pymc-bot/tools/validate.py --mode git-tree --repo . --ref "${{ steps.changes.outputs.head_sha }}"
+
+      - name: Install ClamAV
+        if: ${{ steps.changes.outputs.count != '0' }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -yq --no-install-recommends clamav
+
+      - name: Update ClamAV signatures (fail closed on failure)
+        if: ${{ steps.changes.outputs.count != '0' }}
+        run: |
+          set -euo pipefail
+          sudo freshclam --stdout
+
+      - name: ClamAV scan of changed pymc-bot/ files and decoded .pymcbot sources
+        if: ${{ steps.changes.outputs.count != '0' }}
+        run: |
+          set -euo pipefail
+          python3 pymc-bot/tools/clamav_scan.py \
+            --mode git-tree --repo . --ref "${{ steps.changes.outputs.head_sha }}" \
+            --changed /tmp/pymc-bot-changed.json \
+            --skip-freshclam --database /var/lib/clamav
+
+      - name: VirusTotal check of changed plugin artifacts and decoded sources
+        if: ${{ steps.changes.outputs.count != '0' }}
+        env:
+          VIRUSTOTAL_API_KEY: ${{ secrets.VIRUSTOTAL_API_KEY }}
+        run: |
+          set -euo pipefail
+          python3 pymc-bot/tools/virustotal_scan.py \
+            --mode git-tree --repo . --ref "${{ steps.changes.outputs.head_sha }}" \
+            --changed /tmp/pymc-bot-changed.json
