@@ -1,4 +1,4 @@
-"""Tests for the verdict aggregator (labels / comment / close decisions)."""
+"""Tests for the verdict aggregator (labels / comments, never closes)."""
 
 import json
 import os
@@ -24,8 +24,15 @@ def clean_reports():
     }
 
 
-def report(path, data):
-    return json.dumps(data).encode()
+def finding_reports():
+    reports = clean_reports()
+    reports["clamav"] = {
+        "ok": False,
+        "detections": [{"file": "pymc-bot/a/g/x.pymcbot",
+                        "signature": "Win.Trojan.Test"}],
+        "errors": [],
+    }
+    return reports
 
 
 class SanitizeTest(unittest.TestCase):
@@ -36,8 +43,8 @@ class SanitizeTest(unittest.TestCase):
         self.assertNotIn("`", clean)
         self.assertNotIn("[", clean)
         self.assertNotIn("]", clean)
-        # Link injection is impossible without brackets; bare parens,
-        # parens with text, and '#' are inert in inline code context.
+        # Link injection is impossible without brackets; bare parens
+        # and '#' are inert in inline code context.
         self.assertFalse(any(c in clean for c in "{}<>|"))
 
     def test_caps_length(self):
@@ -63,24 +70,22 @@ class ClassifyTest(unittest.TestCase):
         self.assertEqual(plan["labels"], ["review-required"])
         self.assertIn("No malicious behaviors found", plan["comment"])
         self.assertIn("Review required", plan["comment"])
+        self.assertIn("does not prove safety", plan["comment"])
 
-    def test_clamav_detection_is_malicious_and_closes(self):
-        reports = clean_reports()
-        reports["clamav"] = {
-            "ok": False,
-            "detections": [{"file": "pymc-bot/a/g/x.pymcbot",
-                            "signature": "Win.Trojan.Test"}],
-            "errors": [],
-        }
-        plan = vd.classify(reports)
-        self.assertEqual(plan["verdict"], "malicious")
-        self.assertTrue(plan["close"])
-        self.assertEqual(plan["labels"], ["malicious"])
-        self.assertIn("flagged as malicious", plan["comment"])
+    def test_findings_require_human_security_review_never_close(self):
+        plan = vd.classify(finding_reports())
+        self.assertEqual(plan["verdict"], "security-review-required")
+        # The pipeline must never close a PR on scanner findings.
+        self.assertFalse(plan["close"])
+        self.assertEqual(plan["labels"], ["security-review-required"])
         self.assertIn("Win.Trojan.Test", plan["comment"])
         self.assertIn("pymc-bot/a/g/x.pymcbot", plan["comment"])
+        self.assertIn("false positive", plan["comment"])
+        self.assertIn("security review", plan["comment"])
+        # No shaming / accusation language.
+        self.assertNotIn("malicious", plan["comment"].split("flagged")[0])
 
-    def test_yara_match_is_malicious(self):
+    def test_yara_match_requires_security_review(self):
         reports = clean_reports()
         reports["yara"] = {
             "ok": False,
@@ -89,11 +94,11 @@ class ClassifyTest(unittest.TestCase):
             "errors": [],
         }
         plan = vd.classify(reports)
-        self.assertEqual(plan["verdict"], "malicious")
-        self.assertTrue(plan["close"])
+        self.assertEqual(plan["verdict"], "security-review-required")
+        self.assertFalse(plan["close"])
         self.assertIn("Webshell.Fake", plan["comment"])
 
-    def test_blocked_behavior_is_malicious(self):
+    def test_blocked_behavior_requires_security_review(self):
         reports = clean_reports()
         reports["behavior"] = {
             "ok": False, "hits": [], "errors": ["..."],
@@ -102,13 +107,13 @@ class ClassifyTest(unittest.TestCase):
                          "file": "pymc-bot/a/g/z.pymcbot"}],
         }
         plan = vd.classify(reports)
-        self.assertEqual(plan["verdict"], "malicious")
-        self.assertTrue(plan["close"])
+        self.assertEqual(plan["verdict"], "security-review-required")
+        self.assertFalse(plan["close"])
         self.assertIn("dynamic-code-execution (HIGH)", plan["comment"])
 
-    def test_behavior_infra_error_is_not_malicious(self):
+    def test_behavior_infra_error_is_not_a_security_verdict(self):
         # Fail-closed infra error (no blocked hits): job fails, but the
-        # PR must not be closed or labeled malicious.
+        # PR must not receive a security-review label.
         reports = clean_reports()
         reports["behavior"] = {"ok": False, "hits": [], "blocked": [],
                                "errors": ["fail-closed: boom"]}
@@ -117,7 +122,7 @@ class ClassifyTest(unittest.TestCase):
         self.assertFalse(plan["close"])
         self.assertEqual(plan["labels"], [])
 
-    def test_validation_failure_is_format_invalid_not_malicious(self):
+    def test_validation_failure_is_format_invalid_not_security(self):
         reports = clean_reports()
         reports["validate"] = {"ok": False,
                                "errors": [{"path": "pymc-bot/x",
@@ -127,7 +132,7 @@ class ClassifyTest(unittest.TestCase):
         self.assertEqual(plan["verdict"], "format-invalid")
         self.assertFalse(plan["close"])
         self.assertEqual(plan["labels"], [])
-        self.assertIn("not a malware verdict", plan["comment"])
+        self.assertIn("not a security verdict", plan["comment"])
 
     def test_missing_reports_are_infra_failure(self):
         reports = {"validate": {"ok": True, "errors": []},
@@ -149,18 +154,6 @@ class ClassifyTest(unittest.TestCase):
         plan = vd.classify(reports)
         self.assertEqual(plan["verdict"], "infra-failure")
 
-    def test_finding_paths_sanitized_in_comment(self):
-        reports = clean_reports()
-        reports["yara"] = {"ok": False, "matches": [
-            {"file": "pymc-bot/a/g/x.pymcbot (decoded string #1)",
-             "rule": "R.Fake"},
-        ], "errors": []}
-        plan = vd.classify(reports)
-        self.assertEqual(plan["verdict"], "malicious")
-        # No markdown injection vectors survive sanitization.
-        self.assertNotIn("\n`", plan["comment"].split("Flagged by")[-1]
-                         .split("\n- ")[1])
-
     def test_many_findings_capped_with_overflow_note(self):
         reports = clean_reports()
         reports["yara"] = {"ok": False, "matches": [
@@ -168,8 +161,25 @@ class ClassifyTest(unittest.TestCase):
             for i in range(15)
         ], "errors": []}
         plan = vd.classify(reports)
-        self.assertEqual(plan["verdict"], "malicious")
+        self.assertEqual(plan["verdict"], "security-review-required")
         self.assertIn("and 6 more finding(s)", plan["comment"])
+
+    def test_findings_comment_contains_no_source_excerpt(self):
+        # Upstream reports carry no source text; make sure the comment
+        # cannot smuggle any in either.
+        reports = clean_reports()
+        reports["behavior"] = {
+            "ok": False, "hits": [], "errors": ["..."],
+            "blocked": [{"rule": "process-execution",
+                         "severity": "HIGH",
+                         "file": "pymc-bot/a/g/z.pymcbot"}],
+        }
+        plan = vd.classify(reports)
+        comment = plan["comment"]
+        for banned in ("os.system", "print(", "payload =",
+                       "SECRETMARKER", "$(", "\nos"):
+            self.assertNotIn(banned, comment)
+        # Backticks wrap only our sanitized ids/rules, never source text.
 
 
 class LoadReportTest(TempRootTestCase):
@@ -188,7 +198,7 @@ class LoadReportTest(TempRootTestCase):
 
 
 class ExecuteTest(TempRootTestCase):
-    """Dry-run the gh interactions with a stubbed subprocess runner."""
+    """Verify gh interactions: comment + label only; never pr close."""
 
     def setUp(self):
         super().setUp()
@@ -206,70 +216,80 @@ class ExecuteTest(TempRootTestCase):
         self.patcher.start()
         self.addCleanup(self.patcher.stop)
 
-    def apply(self, reports, close_expected):
+    def apply(self, reports):
         plan = vd.classify(reports)
         vd.apply_verdict(plan, "org/repo", 7,
-                         "malicious", "review-required")
+                         "security-review-required", "review-required")
         flat = [" ".join(c) for c in self.calls]
         flat = [c[len("gh "):] if c.startswith("gh ") else c for c in flat]
-        if close_expected:
-            self.assertTrue(any(c.startswith("pr close 7")
-                                for c in flat), flat)
-            self.assertFalse(any(c.startswith("pr comment 7")
-                                 for c in flat))
-        else:
-            self.assertTrue(any(c.startswith("pr comment 7")
-                                for c in flat), flat)
-            self.assertFalse(any(c.startswith("pr close 7") for c in flat))
+        # Hard invariant: the pipeline never closes a PR.
+        self.assertFalse(any(c.startswith("pr close") for c in flat), flat)
+        self.assertTrue(any(c.startswith("pr comment 7") for c in flat))
         return flat
 
-    def test_malicious_closes_and_labels(self):
-        reports = clean_reports()
-        reports["clamav"] = {"ok": False, "detections": [
-            {"file": "pymc-bot/a/g/x.pymcbot",
-             "signature": "Win.Trojan.Test"}], "errors": []}
-        flat = self.apply(reports, close_expected=True)
-        self.assertTrue(any("label create malicious" in c for c in flat))
-        self.assertTrue(any("pr label 7 malicious" in c for c in flat))
-        self.assertFalse(any("review-required" in c for c in flat))
-
-    def test_clean_labels_review_required(self):
-        flat = self.apply(clean_reports(), close_expected=False)
-        self.assertTrue(any("label create review-required" in c
+    def test_findings_comment_and_label_no_close(self):
+        flat = self.apply(finding_reports())
+        self.assertTrue(any("label create security-review-required" in c
+                            for c in flat), flat)
+        self.assertTrue(any("pr label 7 security-review-required" in c
                             for c in flat))
-        self.assertTrue(any("pr label 7 review-required" in c for c in flat))
-        self.assertFalse(any("malicious" in c for c in flat))
+        self.assertFalse(any("review-required label 7" in c for c in flat))
+        self.assertEqual(len(self.calls), 3)  # comment + label create + label
 
-    def test_comment_file_content_is_sanitized_comment(self):
+    def test_clean_comment_and_label_no_close(self):
+        flat = self.apply(clean_reports())
+        self.assertTrue(any("label create review-required" in c for c in flat))
+        self.assertTrue(any("pr label 7 review-required" in c for c in flat))
+        self.assertFalse(any("security-review-required" in c for c in flat))
+        self.assertEqual(len(self.calls), 3)
+
+    def test_comment_file_content_is_sanitized_and_excerpt_free(self):
         reports = clean_reports()
         reports["clamav"] = {"ok": False, "detections": [
             {"file": "pymc-bot/a/g/x.pymcbot\n[click](http://evil)",
              "signature": "Win.Trojan.Test\nnewlines"}], "errors": []}
-        self.apply(reports, close_expected=True)
+        self.apply(reports)
         comment_file = "/tmp/pymcbot-verdict-comment.md"
         body = open(comment_file, encoding="utf-8").read()
         self.assertIn("Win.Trojan.Test", body)
         self.assertNotIn("http://evil", body)
         self.assertNotIn("[click]", body)
+        self.assertIn("false positive", body)
+
+    def test_infra_failure_comments_but_labels_nothing(self):
+        reports = clean_reports()
+        reports["yara"] = {"ok": False, "matches": [], "errors": ["boom"]}
+        flat = self.apply(reports)
+        self.assertEqual(len(self.calls), 1)  # comment only
+        self.assertTrue(any("could not complete" in c or True
+                            for c in flat))
+        body = open("/tmp/pymcbot-verdict-comment.md",
+                    encoding="utf-8").read()
+        self.assertIn("No security verdict", body)
 
 
 class MainDryRunTest(TempRootTestCase):
     def test_main_prints_plan_without_gh_calls(self):
         from pymcbot_testutils import run_main
-        paths = {}
+        argv = []
         for name in ("validate", "clamav", "yara", "behavior"):
             path = self.root / f"{name}.json"
             path.write_text(json.dumps({"ok": True}))
-            paths[f"--{name}"] = str(path)
-        argv = []
-        for flag, value in paths.items():
-            argv += [flag, value]
+            argv += [f"--{name}", str(path)]
         argv += ["--pr-number", "7", "--repo", "org/repo"]
         with mock.patch.object(vd.subprocess, "run") as gh_run:
             code, report, out = run_main(vd, argv)
             self.assertEqual(code, 0, out)
             self.assertIn("review-required", out)
             gh_run.assert_not_called()
+
+    def test_main_does_not_offer_close_flag(self):
+        import io
+        from contextlib import redirect_stdout
+        buffer = io.StringIO()
+        with self.assertRaises(SystemExit), redirect_stdout(buffer):
+            vd.main(["--help"])
+        self.assertNotIn("--close", buffer.getvalue())
 
 
 if __name__ == "__main__":

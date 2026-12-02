@@ -125,6 +125,23 @@ class ScanRunTest(TempRootTestCase):
         det = report["detections"][0]
         self.assertEqual(det["signature"], "Win.Trojan.Fake-1")
         self.assertTrue(det["file"].startswith("pymc-bot/"), out)
+        # Only signature + safe file id: no staging paths, no content.
+        self.assertEqual(set(det.keys()), {"file", "signature"})
+
+    def test_report_never_contains_plugin_content_or_staging_path(self):
+        from pymcbot_testutils import write_file
+        marker = "CLAMMARKER-no-print-3fZ"
+        write_file(self.root, "pymc-bot/alice/greeter/x.pymcbot",
+                   json.dumps({"source": f"payload = '{marker}'; "
+                                          "print('prefixed text here')"
+                               }).encode())
+        os.environ["FAKE_CLAM_MODE"] = "detect"
+        code, report, out = self.run_scan()
+        self.assertEqual(code, 1, out)
+        self.assertNotIn(marker, out)
+        self.assertNotIn("payload =", out)
+        self.assertNotIn("prefixed text", out)
+        self.assertNotIn("/tmp/pymcbot-scan-", out)
 
     def test_clamscan_error_fails_closed(self):
         os.environ["FAKE_CLAM_MODE"] = "error"

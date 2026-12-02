@@ -150,25 +150,32 @@ Fail-closed rule: any detection (ClamAV, YARA, or behavioral), any
 missing/invalid rule set, any unexpected scanner output, or any timeout
 **fails the check**. Nothing is silently skipped.
 
-### Verdict labels: malicious vs. review-required
+### Verdict labels: findings → human security review (never auto-closed)
 
 After every scan, the verdict step classifies the pull request and acts
-on it (`always()` — it also runs when a scan step failed):
+on it (`always()` — it also runs when a scan step failed). The
+pipeline **never closes a pull request and never labels one
+"malicious"**: scanner findings can be false positives, so only a human
+maintainer decides the outcome. The security *check* still fails
+(red job, fail closed), but the PR itself stays open.
 
 | Verdict | When | Actions |
 | ------- | ---- | ------- |
-| `malicious` | Any scanner reported a detection (ClamAV signature, YARA rule, or blocked behavior at/above the threshold) | Applies the **`malicious`** label, posts a comment listing what was flagged (sanitized rule names, signatures, and file paths), and **closes the pull request**. |
+| `security-review-required` | Any scanner reported a finding (ClamAV signature, YARA rule, or blocked behavior at/above the threshold) | Applies the **`security-review-required`** label (orange) and comments with what was flagged (sanitized rule names, signatures, and file paths only) plus an explicit note that **findings can be false positives** and that a maintainer security review decides the outcome. |
 | `review-required` | Every check ran and **no malicious behaviors found** | Applies the **`review-required`** label and comments that all scans passed and that **maintainer review is required** — a clean scan does not prove safety. The PR stays open. |
-| `format-invalid` | Only the submission-format validation failed | Comments that the format must be fixed; **not** closed, **not** labeled malicious. |
-| `infra-failure` | A check crashed, was skipped, or produced no usable report | Comments that no malware verdict was made and the checks must re-run. The job stays red (fail closed) and the PR stays open. |
+| `format-invalid` | Only the submission-format validation failed | Comments that the format must be fixed; **not** a security verdict, no label. |
+| `infra-failure` | A check crashed, was skipped, or produced no usable report | Comments that no security verdict was made and the checks must re-run. The job stays red (fail closed) and the PR stays open. |
 
-The labels are created on first use (`malicious` in dark red,
-`review-required` in yellow). Closing and labeling require minimal
+The labels are created on first use (`security-review-required` in
+orange, `review-required` in yellow).
+Labeling and commenting require minimal
 `pull-requests: write` / `issues: write` permissions; `contents` stays
 `read`, and no repository code or settings can be modified. All comment
 text is built from **sanitized** values only (PR-controlled strings are
 restricted to a safe character set and length-capped, so they cannot
-inject markdown, links, or commands into comments). PRs that do not
+inject markdown, links, or commands into comments), and reports never
+contain source excerpts — only rule/signature names, severities, and
+safe file identifiers. PRs that do not
 touch `pymc-bot/` never receive a verdict, label, or comment.
 
 ### End-to-end verification (2026-11-29/30, observed on CI)
@@ -209,6 +216,41 @@ other) submission step. The only outbound network traffic is the CI
 runner *downloading* scanner engines and pinned rule sets (ClamAV
 signatures via `freshclam`, YARA-Forge and signature-base rules). PR
 content never leaves GitHub's infrastructure.
+
+> **Note:** GitHub itself still hosts the public pull request and the
+> workflow logs. Everything the pipeline prints (JSON reports,
+> annotations) is visible to anyone who can see the repository — which
+> is exactly why reports are restricted to rule/signature names,
+> severities, and safe file identifiers, with no source excerpts and no
+> secret values.
+
+### Report hygiene
+
+Scanner reports and CI logs never contain plugin source excerpts,
+secret values, or text surrounding a match. Each finding is reported as
+exactly three fields: the rule or signature **name**, the **severity**,
+and the **safe file identifier** (repository path, optionally with a
+decoded-string index). This is enforced by construction in the tools
+and covered by regression tests.
+
+### Scanner limits (read before trusting a clean scan)
+
+- **Clean does not mean safe.** All of these are pattern- and
+  behavior-based detectors. They miss novel logic, subtle backdoors,
+  logic bombs, and anything crafted to avoid known patterns. Human
+  review is always required (`review-required` on every clean PR).
+- **Behavioral analysis is Python-first.** The AST analyzer
+  (`behavior_scan.py`) understands Python source deeply; for **Rust,
+  C, and other non-Python languages** it only applies the literal/regex
+  patterns, which is substantially weaker coverage. Prefer submitting
+  Python source; treat non-Python submissions with extra manual
+  scrutiny.
+- **Signatures only catch known things.** ClamAV and YARA reflect
+  their rule sets' coverage (and YARA community rules can also produce
+  false positives — that is why findings trigger review, not closure).
+- **Decoded-string scanning is only as good as the JSON structure.**
+  Source hidden in unusual encodings inside strings (beyond what the
+  format allows) could evade the literal patterns.
 
 ## 7. Repository setup (required once)
 

@@ -105,6 +105,20 @@ class WorkflowSecurityTest(unittest.TestCase):
     def test_pass_through_for_other_prs(self):
         self.assertIn("does not touch pymc-bot/", self.text)
 
+    def test_scanning_scoped_to_pymc_bot_only(self):
+        # The changed-file filter is a git pathspec limited to pymc-bot/.
+        self.assertIn('-- pymc-bot/', self.text)
+        self.assertIn('git diff --name-only -z "$BASE_SHA" "$HEAD_SHA"',
+                      self.text)
+        # No other application directory is ever referenced.
+        self.assertNotIn("-- src/", self.text)
+        self.assertNotIn("git diff --name-only -z \"$BASE_SHA\" "
+                         "\"$HEAD_SHA\" -- .", self.text)
+
+    def test_verdict_never_closes_pull_requests(self):
+        self.assertNotIn("pr close", self.text)
+        self.assertNotIn("gh pr close", self.text)
+
     def test_concurrency_cancels_superseded_runs(self):
         self.assertIn("cancel-in-progress: true", self.text)
 
