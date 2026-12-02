@@ -144,10 +144,32 @@ otherwise it exits successfully without scanning anything.
 | ClamAV | Updates signatures with `freshclam` (must succeed — no stale signatures; the auto-started `clamav-freshclam` daemon is stopped first so it cannot lock the log), then scans **all changed `pymc-bot/` files plus every decoded string inside changed `.pymcbot` artifacts** with `--alert-encrypted` and hard bounds (`--max-scantime`, `--max-filesize`, `--max-files`, `--max-recursion`, step-level timeouts, file-count and byte caps). |
 | YARA | Downloads two pinned community rule sets — the **YARA-Forge `extended`** pack (release tag `20261129` of `YARAHQ/yara-forge`; release commit recorded in the workflow) plus **`Neo23x0/signature-base`** (pinned by full commit SHA) — compile-filters them with `yarac` (individual files that fail to compile are excluded; the run **fails closed** if fewer than 100 rule files survive or none download), and scans the same staged raw files and decoded `.pymcbot` strings offline with a `yara --timeout` bound. Catches obfuscated scripts, webshells, packers, exploit kits, and malware-family patterns that signature AV misses. **Any rule match is a blocking detection** — there is deliberately no rule allowlisting, so a false positive is resolved by maintainer review, never by silence. |
 | Behavior | **AST-based behavioral analysis** (`pymc-bot/tools/behavior_scan.py`) of every decoded source string: parses it with Python's `ast` module (never executes it) and flags process execution (`os.system`, `subprocess`, `pty`), dynamic code (`eval`/`exec`/`compile`/`__import__`/`importlib`), outbound networking (raw sockets, `urllib`, `requests`, `httpx`, FTP/Telnet/SSH clients, DNS resolution), unsafe deserialization (`pickle`/`marshal`), deobfuscation chains (`base64`→`exec`, `chr()` built strings, `getattr(__builtins__, …)`), destructive file operations (`shutil.rmtree`, mass deletion), credential/identity access (`os.environ`, keychains, `.ssh`/`.aws` files), and literal patterns in any language (download-pipe-shell one-liners, PowerShell `-enc`, raw-IP endpoints, tunneling tools). MEDIUM+ severity **blocks** by default (`--min-severity` tunes it); internal analyzer errors fail closed. |
+| Verdict | Aggregates all reports (`pymc-bot/tools/verdict.py`) and labels the PR accordingly — see the next section. |
 
 Fail-closed rule: any detection (ClamAV, YARA, or behavioral), any
 missing/invalid rule set, any unexpected scanner output, or any timeout
 **fails the check**. Nothing is silently skipped.
+
+### Verdict labels: malicious vs. review-required
+
+After every scan, the verdict step classifies the pull request and acts
+on it (`always()` — it also runs when a scan step failed):
+
+| Verdict | When | Actions |
+| ------- | ---- | ------- |
+| `malicious` | Any scanner reported a detection (ClamAV signature, YARA rule, or blocked behavior at/above the threshold) | Applies the **`malicious`** label, posts a comment listing what was flagged (sanitized rule names, signatures, and file paths), and **closes the pull request**. |
+| `review-required` | Every check ran and **no malicious behaviors found** | Applies the **`review-required`** label and comments that all scans passed and that **maintainer review is required** — a clean scan does not prove safety. The PR stays open. |
+| `format-invalid` | Only the submission-format validation failed | Comments that the format must be fixed; **not** closed, **not** labeled malicious. |
+| `infra-failure` | A check crashed, was skipped, or produced no usable report | Comments that no malware verdict was made and the checks must re-run. The job stays red (fail closed) and the PR stays open. |
+
+The labels are created on first use (`malicious` in dark red,
+`review-required` in yellow). Closing and labeling require minimal
+`pull-requests: write` / `issues: write` permissions; `contents` stays
+`read`, and no repository code or settings can be modified. All comment
+text is built from **sanitized** values only (PR-controlled strings are
+restricted to a safe character set and length-capped, so they cannot
+inject markdown, links, or commands into comments). PRs that do not
+touch `pymc-bot/` never receive a verdict, label, or comment.
 
 ### End-to-end verification (2026-11-29/30, observed on CI)
 
@@ -172,8 +194,11 @@ skipped.
   and read with `git ls-tree` / `git cat-file` as **inert data**. The
   fetched SHA must equal the event's head SHA or the job fails. PR
   content is never executed, installed, or run.
-- The job has `permissions: contents: read`, actions are pinned by full
-  commit SHA, and `persist-credentials: false` keeps the token out of
+- The job has `permissions: contents: read` for everything except the
+  final verdict step's minimal `pull-requests: write` / `issues: write`
+  (label/comment/close only — no repository content or settings can be
+  changed); actions are pinned by full commit SHA, and
+  `persist-credentials: false` keeps the token out of
   git config.
 
 ### Privacy: nothing ever leaves the runner

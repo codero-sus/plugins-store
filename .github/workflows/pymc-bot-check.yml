@@ -28,6 +28,12 @@ on:
 
 permissions:
   contents: read
+  # Minimal write grants for the verdict step only (labels, PR comment,
+  # closing a PR flagged as malicious).  No code or repository content
+  # can be modified; the verdict step runs trusted base-branch code and
+  # only uses sanitized values in comment text.
+  pull-requests: write
+  issues: write
 
 concurrency:
   group: pymc-bot-check-${{ github.event.pull_request.number }}
@@ -83,7 +89,13 @@ jobs:
 
       - name: Validate pymc-bot submission format at the PR head
         if: ${{ steps.changes.outputs.count != '0' }}
-        run: python3 pymc-bot/tools/validate.py --mode git-tree --repo . --ref "${{ steps.changes.outputs.head_sha }}"
+        run: |
+          set -uo pipefail
+          rc=0
+          output="$(python3 pymc-bot/tools/validate.py \
+            --mode git-tree --repo . --ref "${{ steps.changes.outputs.head_sha }}")" || rc=$?
+          printf '%s\n' "$output" | tee /tmp/report-validate.json
+          exit "$rc"
 
       - name: Install ClamAV and YARA
         if: ${{ steps.changes.outputs.count != '0' }}
@@ -181,7 +193,7 @@ jobs:
             --changed /tmp/pymc-bot-changed.json \
             --rules-dir /tmp/yara-rules \
             --scan-timeout 300)" || rc=$?
-          printf '%s\n' "$output"
+          printf '%s\n' "$output" | tee /tmp/report-yara.json
           if [ "$rc" -ne 0 ]; then
             printf '%s\n' "$output" | jq -r '.errors[]? | "::error::" + (.[0:160])' || true
             printf '%s\n' "$output" | jq -r '.matches[]? | "::error::YARA match " + .rule + " in " + .file' || true
@@ -197,7 +209,7 @@ jobs:
             --mode git-tree --repo . --ref "${{ steps.changes.outputs.head_sha }}" \
             --changed /tmp/pymc-bot-changed.json \
             --skip-freshclam --database /var/lib/clamav)" || rc=$?
-          printf '%s\n' "$output"
+          printf '%s\n' "$output" | tee /tmp/report-clamav.json
           if [ "$rc" -ne 0 ]; then
             printf '%s\n' "$output" | jq -r '.errors[]? | "::error::" + (.[0:160])' || true
             printf '%s\n' "$output" | jq -r '.detections[]? | "::error::" + ((.file // "?") + " flagged " + (.signature // "?"))' || true
@@ -213,9 +225,26 @@ jobs:
             --mode git-tree --repo . --ref "${{ steps.changes.outputs.head_sha }}" \
             --changed /tmp/pymc-bot-changed.json \
             --min-severity MEDIUM)" || rc=$?
-          printf '%s\n' "$output"
+          printf '%s\n' "$output" | tee /tmp/report-behavior.json
           if [ "$rc" -ne 0 ]; then
             printf '%s\n' "$output" | jq -r '.errors[]? | "::error::" + (.[0:160])' || true
             printf '%s\n' "$output" | jq -r '.hits[]? | "::error::behavior " + .rule + " (" + .severity + ") in " + .file' || true
             exit "$rc"
           fi
+
+      - name: Verdict — label and close malicious PRs; mark clean ones review-required
+        if: ${{ always() && steps.changes.outputs.count != '0' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -uo pipefail
+          python3 pymc-bot/tools/verdict.py \
+            --validate /tmp/report-validate.json \
+            --clamav /tmp/report-clamav.json \
+            --yara /tmp/report-yara.json \
+            --behavior /tmp/report-behavior.json \
+            --pr-number "$PR_NUMBER" \
+            --repo "${{ github.repository }}" \
+            --execute

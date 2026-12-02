@@ -23,10 +23,23 @@ class WorkflowSecurityTest(unittest.TestCase):
         self.assertIn(f"actions/checkout@{CHECKOUT_SHA}", self.text)
         self.assertIn(f"actions/setup-python@{SETUP_PYTHON_SHA}", self.text)
 
-    def test_read_only_permissions(self):
+    def test_read_only_contents_and_pr_write_for_verdict(self):
         self.assertIn("permissions:", self.text)
         self.assertRegex(self.text,
                          r"permissions:\s*\n\s*contents:\s*read")
+        self.assertIn("pull-requests: write", self.text)
+        self.assertIn("issues: write", self.text)
+
+    def test_verdict_step_present_and_wired(self):
+        self.assertIn("pymc-bot/tools/verdict.py", self.text)
+        self.assertIn("--execute", self.text)
+        for name in ("report-validate.json", "report-clamav.json",
+                     "report-yara.json", "report-behavior.json"):
+            self.assertIn(name, self.text)
+        # The verdict must also run when an earlier scan step failed.
+        self.assertRegex(
+            self.text,
+            r"if: \$\{\{ always\(\) && steps\.changes\.outputs\.count != '0' \}\}")
 
     def test_triggers_on_pull_request_target(self):
         self.assertIn("pull_request_target", self.text)
@@ -87,7 +100,7 @@ class WorkflowSecurityTest(unittest.TestCase):
 
     def test_steps_gated_on_pymc_bot_changes(self):
         self.assertGreaterEqual(
-            self.text.count("steps.changes.outputs.count != '0'"), 5)
+            self.text.count("steps.changes.outputs.count != '0'"), 9)
 
     def test_pass_through_for_other_prs(self):
         self.assertIn("does not touch pymc-bot/", self.text)

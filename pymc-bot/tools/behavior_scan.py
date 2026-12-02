@@ -359,6 +359,8 @@ def scan_behaviors(source, selected, *, min_severity, max_preview) -> dict:
     return {
         "ok": not blocking and not errors,
         "hits": hits,
+        "blocked": [{"rule": h["rule"], "severity": h["severity"],
+                     "file": h["file"]} for h in blocking],
         "errors": errors,
         "artifacts": len(artifacts),
         "sources_parsed": parsed,
