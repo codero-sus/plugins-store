@@ -231,15 +231,16 @@ class ExecuteTest(TempRootTestCase):
         flat = self.apply(finding_reports())
         self.assertTrue(any("label create security-review-required" in c
                             for c in flat), flat)
-        self.assertTrue(any("pr label 7 security-review-required" in c
-                            for c in flat))
+        self.assertTrue(any('pr edit 7 --repo org/repo --add-label '
+                            'security-review-required' in c for c in flat))
         self.assertFalse(any("review-required label 7" in c for c in flat))
-        self.assertEqual(len(self.calls), 3)  # comment + label create + label
+        self.assertEqual(len(self.calls), 3)  # comment + label create + pr edit
 
     def test_clean_comment_and_label_no_close(self):
         flat = self.apply(clean_reports())
         self.assertTrue(any("label create review-required" in c for c in flat))
-        self.assertTrue(any("pr label 7 review-required" in c for c in flat))
+        self.assertTrue(any('pr edit 7 --repo org/repo --add-label '
+                            'review-required' in c for c in flat))
         self.assertFalse(any("security-review-required" in c for c in flat))
         self.assertEqual(len(self.calls), 3)
 

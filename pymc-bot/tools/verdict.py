@@ -207,11 +207,14 @@ def apply_verdict(plan: dict, repo: str, pr_number: int,
     for verdict_label in plan["labels"]:
         name = label_map.get(verdict_label, verdict_label)
         color = colors.get(verdict_label, "CCCCCC")
-        # Ensure the label exists, then apply it.  Existing labels are
-        # left untouched (create --force updates only on conflict).
+        # Ensure the label exists, then apply it with `gh pr edit
+        # --add-label` (there is no `gh pr label` command).  Existing
+        # labels are left untouched (create --force updates only on
+        # conflict).
         _run_gh(["label", "create", name, "--repo", repo,
                  "--color", color, "--force"])
-        _run_gh(["pr", "label", str(pr_number), name, "--repo", repo])
+        _run_gh(["pr", "edit", str(pr_number), "--repo", repo,
+                 "--add-label", name])
 
 
 def main(argv=None) -> int:
