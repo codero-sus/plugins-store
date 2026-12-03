@@ -31,6 +31,9 @@ from __future__ import annotations
 
 import argparse
 import ast
+import base64
+import binascii
+import codecs
 import re
 import sys
 
@@ -46,6 +49,9 @@ from pymcbot_sources import (
     emit_report,
     select_changed_files,
 )
+
+import behavior_match as match
+import behavior_rules as rules
 
 # Fail closed on hits at or above this severity.  The default is
 # deliberately strict: MEDIUM behaviors block and need human review.
@@ -298,6 +304,7 @@ def scan_behaviors(source, selected, *, min_severity) -> dict:
         return {"ok": True, "hits": [], "blocked": [], "errors": [],
                 "artifacts": 0, "sources_parsed": 0,
                 "strings_analyzed": 0, "min_severity": min_severity,
+                "catalog": rules.capability_stats(),
                 "notices": notices}
 
     threshold = SEVERITY_ORDER[min_severity]
@@ -323,12 +330,14 @@ def scan_behaviors(source, selected, *, min_severity) -> dict:
             string_count += 1
             display = sf.path if index == 0 else \
                 f"{sf.path} (decoded string #{index})"
+            catalog_hits = match.CATALOG.scan_text(text)
             ast_hits = analyze_python_source(text)
             if ast_hits is None:
-                rule_hits = analyze_literal(text)
+                rule_hits = catalog_hits + analyze_literal(text)
             else:
                 parsed += 1
-                rule_hits = ast_hits + analyze_literal(text)
+                rule_hits = catalog_hits + ast_hits + \
+                    analyze_literal(text)
             for rule, severity in rule_hits:
                 key = (rule, severity, display)
                 if key in seen:
@@ -352,6 +361,7 @@ def scan_behaviors(source, selected, *, min_severity) -> dict:
         "sources_parsed": parsed,
         "strings_analyzed": string_count,
         "min_severity": min_severity,
+        "catalog": rules.capability_stats(),
         "notices": notices,
     }
 

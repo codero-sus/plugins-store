@@ -143,7 +143,7 @@ otherwise it exits successfully without scanning anything.
 | Format validation | Validates the **entire `pymc-bot/` tree at the PR head** (not just changed files). |
 | ClamAV | Updates signatures with `freshclam` (must succeed — no stale signatures; the auto-started `clamav-freshclam` daemon is stopped first so it cannot lock the log), then scans **all changed `pymc-bot/` files plus every decoded string inside changed `.pymcbot` artifacts** with `--alert-encrypted` and hard bounds (`--max-scantime`, `--max-filesize`, `--max-files`, `--max-recursion`, step-level timeouts, file-count and byte caps). |
 | YARA | Downloads two pinned community rule sets — the **YARA-Forge `extended`** pack (release tag `20261129` of `YARAHQ/yara-forge`; release commit recorded in the workflow) plus **`Neo23x0/signature-base`** (pinned by full commit SHA) — compile-filters them with `yarac` (individual files that fail to compile are excluded; the run **fails closed** if fewer than 100 rule files survive or none download), and scans the same staged raw files and decoded `.pymcbot` strings offline with a `yara --timeout` bound. Catches obfuscated scripts, webshells, packers, exploit kits, and malware-family patterns that signature AV misses. **Any rule match is a blocking detection** — there is deliberately no rule allowlisting, so a false positive is resolved by maintainer review, never by silence. |
-| Behavior | **AST-based behavioral analysis** (`pymc-bot/tools/behavior_scan.py`) of every decoded source string: parses it with Python's `ast` module (never executes it) and flags process execution (`os.system`, `subprocess`, `pty`), dynamic code (`eval`/`exec`/`compile`/`__import__`/`importlib`), outbound networking (raw sockets, `urllib`, `requests`, `httpx`, FTP/Telnet/SSH clients, DNS resolution), unsafe deserialization (`pickle`/`marshal`), deobfuscation chains (`base64`→`exec`, `chr()` built strings, `getattr(__builtins__, …)`), destructive file operations (`shutil.rmtree`, mass deletion), credential/identity access (`os.environ`, keychains, `.ssh`/`.aws` files), and literal patterns in any language (download-pipe-shell one-liners, PowerShell `-enc`, raw-IP endpoints, tunneling tools). MEDIUM+ severity **blocks** by default (`--min-severity` tunes it); internal analyzer errors fail closed. |
+| Behavior | **Capability-catalog behavioral analysis** (`pymc-bot/tools/behavior_scan.py`) of every decoded source string. The analyzer never executes content. It combines (1) AST analysis of parseable Python (process execution, dynamic code, outbound networking, unsafe deserialization, deobfuscation chains, destructive file operations, credential/identity access), (2) literal/regex patterns for any language (download-pipe-shell one-liners, PowerShell `-enc`, raw-IP endpoints, tunneling tools), and (3) the **capability catalog** (`pymc-bot/tools/behavior_rules.py`): **391 curated capabilities** (dangerous APIs, offensive tools, credential/exe/path artifacts, exfiltration endpoints, persistence locations) deterministically expanded into **over 338,000 distinct detection patterns** — direct/quoted forms, path prefixes, Windows/Unix case renderings, and hex/base64/url-safe-base64/ROT13 encodings — each classified **HIGH**, **MEDIUM**, or **LOW**. The generated space is detected by `pymc-bot/tools/behavior_match.py` form-class matchers (bounded case-insensitive core regexes, `from M import A` / `getattr` / `__import__` / `import_module` shape parsing, and decode-then-rescan of encoded blobs); a regression test verifies **every generated pattern is detectable**. Severity semantics: **HIGH** = execution/exfiltration/credential theft/destructive; **MEDIUM** = review-worthy recon/env/dynamic-import/remote services; **LOW** = informational fingerprinting/screen/clipboard/audio (LOW never blocks alone at the default threshold). MEDIUM+ **blocks** by default (`--min-severity` tunes it); internal analyzer errors fail closed. |
 | Verdict | Aggregates all reports (`pymc-bot/tools/verdict.py`) and labels the PR accordingly — see the next section. |
 
 Fail-closed rule: any detection (ClamAV, YARA, or behavioral), any
@@ -241,10 +241,12 @@ and covered by regression tests.
   review is always required (`review-required` on every clean PR).
 - **Behavioral analysis is Python-first.** The AST analyzer
   (`behavior_scan.py`) understands Python source deeply; for **Rust,
-  C, and other non-Python languages** it only applies the literal/regex
-  patterns, which is substantially weaker coverage. Prefer submitting
-  Python source; treat non-Python submissions with extra manual
-  scrutiny.
+  C, and other non-Python languages** it applies the literal/regex
+  patterns and the capability catalog (whose token/phrase/encoded
+  signatures are language-agnostic), but it cannot parse
+  non-Python control flow, which is substantially weaker coverage.
+  Prefer submitting Python source; treat non-Python submissions with
+  extra manual scrutiny.
 - **Signatures only catch known things.** ClamAV and YARA reflect
   their rule sets' coverage (and YARA community rules can also produce
   false positives — that is why findings trigger review, not closure).
@@ -304,6 +306,9 @@ python3 pymc-bot/tools/yara_scan.py --mode local-dir --dir . --rules-dir /tmp/ya
 
 # Behavioral analysis (pure stdlib; fully offline)
 python3 pymc-bot/tools/behavior_scan.py --mode local-dir --dir .
+
+# Capability-catalog stats (capabilities + generated pattern count, JSON)
+python3 pymc-bot/tools/behavior_rules.py
 
 # Test suite (no dependencies; mocked ClamAV/YARA)
 python3 -m unittest discover -s pymc-bot/tests -v

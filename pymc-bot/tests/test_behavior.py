@@ -197,6 +197,62 @@ class LiteralBehaviorTest(BehaviorCase):
         self.assertEqual(report["sources_parsed"], 0)
 
 
+class CatalogBehaviorTest(BehaviorCase):
+    """End-to-end: the behavior_rules capability catalog feeds the
+    scanner; catalog hits keep the {rule, severity, file} shape."""
+
+    def test_catalog_chain_rule_blocks_by_default(self):
+        source = "import ctypes\nhandle = ctypes.cdll.LoadLibrary('x')\n"
+        code, report, out = self.run_behavior(source)
+        self.assertEqual(code, 1, out)
+        self.assertIn("api.ctypes.cdll", self.hits(report))
+        severities = {h["rule"]: h["severity"] for h in report["hits"]}
+        self.assertEqual(severities["api.ctypes.cdll"], "HIGH")
+
+    def test_catalog_encoded_payload_detected(self):
+        import behavior_rules
+        encoded = behavior_rules.b64_encode("os.system")
+        source = f"payload = '{encoded}'\n"
+        code, report, out = self.run_behavior(source)
+        self.assertEqual(code, 1, out)
+        self.assertIn("api.os.system", self.hits(report))
+
+    def test_catalog_from_import_form_detected(self):
+        source = "from urllib.request import urlopen\nurlopen('http://x')\n"
+        code, report, out = self.run_behavior(source)
+        self.assertEqual(code, 1, out)
+        self.assertIn("api.urllib.request.urlopen", self.hits(report))
+
+    def test_catalog_net_phrase_detected_in_non_python_string(self):
+        artifact = json.dumps({
+            "endpoint": "https://webhook.site/abc123",
+        }).encode()
+        files = valid_submission_files(artifact_bytes=artifact)
+        plug = json.loads(files["pymc-bot/alice/greeter/plugin.json"])
+        plug["sha256"] = hashlib.sha256(artifact).hexdigest()
+        files["pymc-bot/alice/greeter/plugin.json"] = json.dumps(plug)
+        code, report, out = self.run_behavior(files=files)
+        self.assertEqual(code, 1, out)
+        self.assertIn("net.webhook-site", self.hits(report))
+
+    def test_catalog_low_only_finding_does_not_block_by_default(self):
+        source = "user = 'whoami'\nprint(user)\n"
+        code, report, out = self.run_behavior(source)
+        self.assertEqual(code, 0, out)
+        self.assertIn("recon.whoami", self.hits(report))
+        self.assertTrue(report["ok"])
+
+    def test_catalog_report_keeps_safe_keys_and_summary(self):
+        import behavior_rules
+        source = "import os\nos.system('id')\n"
+        code, report, out = self.run_behavior(source)
+        self.assertEqual(code, 1, out)
+        for hit in report["hits"]:
+            self.assertEqual(set(hit), {"rule", "severity", "file"})
+        self.assertEqual(
+            report["catalog"], behavior_rules.capability_stats())
+
+
 class ThresholdTest(BehaviorCase):
     def test_medium_hits_block_by_default_high_threshold_allows(self):
         source = "import os\nhome = os.environ.get('HOME')\nprint(home)\n"
