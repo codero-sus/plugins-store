@@ -232,7 +232,7 @@ jobs:
             exit "$rc"
           fi
 
-      - name: Verdict — label and close malicious PRs; mark clean ones review-required
+      - name: Verdict — label PRs for human security review (never auto-closes)
         if: ${{ always() && steps.changes.outputs.count != '0' }}
         env:
           GH_TOKEN: ${{ github.token }}
