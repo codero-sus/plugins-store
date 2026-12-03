@@ -131,11 +131,30 @@ tree of a PR head and rejects:
   `publisher.json`, `plugin.json`, the declared artifact, or reserved
   infrastructure (`README.md`, `.gitkeep`, `tools/`, `tests/`).
 
-## 6. CI checks (`.github/workflows/pymc-bot-check.yml`)
+## 6. CI checks (`.github/workflows/pymc-bot-check.yml` + `.github/workflows/pymc-bot-verdict.yml`)
 
-The workflow runs on every pull request (so it can be a required check)
-but does real work **only when the PR changes files under `pymc-bot/`**;
-otherwise it exits successfully without scanning anything.
+GitHub Actions blocks the `pull_request_target` event by default in
+public repositories (since 2026-12-02), so the pipeline is split across
+two workflows:
+
+- **`pymc-bot-check.yml`** — triggers on `pull_request`, strictly
+  **read-only** (`contents: read`). It performs the actual scans and
+  reports a check on the PR head. Its own file comes from the PR, so a
+  PR could in principle edit it to skip scanning for itself; the
+  trusted verdict workflow below closes that hole.
+- **`pymc-bot-verdict.yml`** — triggers on `workflow_run` when the scan
+  workflow completes. Its file always comes from the **default branch**
+  (a PR can never weaken it). It re-runs the full scan set with trusted
+  default-branch tooling against the exact PR head (fetched as inert
+  Git objects, re-verified SHA), then applies the verdict: labels +
+  explanatory PR comment (**never closes**), and creates the
+  authoritative **`pymc-bot security verdict`** check run on the PR
+  head SHA — the fail-closed gate a branch-protection rule can require,
+  because only trusted code can create it.
+
+Both workflows do real work **only when the PR changes files under
+`pymc-bot/`**; otherwise they pass without scanning anything, so PRs
+that don't touch `pymc-bot/` are unblocked.
 
 | Step | What it does |
 | ---- | ------------ |
@@ -168,9 +187,11 @@ maintainer decides the outcome. The security *check* still fails
 
 The labels are created on first use (`security-review-required` in
 orange, `review-required` in yellow).
-Labeling and commenting require minimal
-`pull-requests: write` / `issues: write` permissions; `contents` stays
-`read`, and no repository code or settings can be modified. All comment
+Labeling, commenting, and the authoritative check run are created only
+by the **trusted default-branch verdict workflow**, which holds minimal
+`pull-requests: write` / `issues: write` / `checks: write` permissions;
+`contents` stays `read`, and no repository code or settings can be
+modified. The scan workflow itself is strictly read-only. All comment
 text is built from **sanitized** values only (PR-controlled strings are
 restricted to a safe character set and length-capped, so they cannot
 inject markdown, links, or commands into comments), and reports never

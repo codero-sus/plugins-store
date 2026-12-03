@@ -23,6 +23,13 @@ false positives, so only a human maintainer decides the outcome.
   usable report.  Commented; no security verdict is made.  The job
   stays red (fail closed) and the PR stays open for a re-run.
 
+With ``--check-run-name`` / ``--head-sha`` the tool additionally
+creates the **authoritative check run** on the PR head SHA (used by the
+trusted default-branch verdict workflow): ``review-required`` maps to a
+success conclusion, every other verdict to failure.  If the check run
+cannot be created the tool exits non-zero — a missing gate must never
+look like a passing verdict.
+
 Only trusted, sanitized values ever reach comment text: rule names,
 signatures, and file paths are restricted to a safe character set and
 length-capped, so PR-controlled content cannot inject markdown, links,
@@ -172,7 +179,10 @@ def classify(reports: dict) -> dict:
             "findings": []}
 
 
-def _run_gh(args: list) -> None:
+def _run_gh(args: list) -> bool:
+    """Run one gh command; returns True on success.  Never raises —
+    label/comment application failures are warnings only (they are a
+    best-effort notification layer, not the gate)."""
     try:
         proc = subprocess.run(["gh", *args], stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE, timeout=60)
@@ -180,10 +190,14 @@ def _run_gh(args: list) -> None:
             detail = proc.stderr.decode("utf-8", "replace").strip()
             print(f"::warning::gh {' '.join(args[:3])} failed: "
                   f"{detail[:160]}")
+            return False
+        return True
     except FileNotFoundError:
         print("::warning::gh executable not found; verdict not applied")
+        return False
     except subprocess.TimeoutExpired:
         print("::warning::gh command timed out; verdict not applied")
+        return False
 
 
 def apply_verdict(plan: dict, repo: str, pr_number: int,
@@ -217,6 +231,63 @@ def apply_verdict(plan: dict, repo: str, pr_number: int,
                  "--add-label", name])
 
 
+# The authoritative check run name (created by the trusted verdict
+# workflow on the exact PR head SHA; see pymc-bot-verdict.yml).
+CHECK_RUN_TITLE_PREFIX = "pymc-bot security verdict"
+
+# Verdict -> check-run conclusion.  Only a clean review-required
+# verdict counts as success; every other verdict fails closed.
+CHECK_RUN_CONCLUSIONS = {
+    REVIEW_REQUIRED: "success",
+    SECURITY_REVIEW: "failure",
+    "format-invalid": "failure",
+    "infra-failure": "failure",
+}
+
+
+def check_run_conclusion(plan: dict) -> str:
+    """Map a verdict plan to the authoritative check-run conclusion."""
+    return CHECK_RUN_CONCLUSIONS.get(plan["verdict"], "failure")
+
+
+def build_check_run_payload(plan: dict, head_sha: str,
+                            check_run_name: str) -> dict:
+    """Build the create-check-run request body.  The title and summary
+    contain only the verdict name and sanitized finding text — never
+    any source excerpt."""
+    return {
+        "name": check_run_name or CHECK_RUN_TITLE_PREFIX,
+        "head_sha": head_sha,
+        "status": "completed",
+        "conclusion": check_run_conclusion(plan),
+        "output": {
+            "title": f"{CHECK_RUN_TITLE_PREFIX}: {plan['verdict']}",
+            "summary": plan["comment"] or plan["verdict"],
+        },
+    }
+
+
+def apply_check_run(plan: dict, repo: str, head_sha: str,
+                    check_run_name: str = "") -> bool:
+    """Create the authoritative check run on the PR head SHA.
+
+    This is the fail-closed signal a branch-protection rule can require:
+    the PR cannot merge while it is missing or failed.  Returns whether
+    the check run was created; the caller exits non-zero otherwise so a
+    missing gate is always visible.
+    """
+    if not head_sha or not re.fullmatch(r"[0-9a-f]{40}", head_sha):
+        print("::error::refusing to create a check run for an invalid "
+              "head SHA")
+        return False
+    payload = build_check_run_payload(plan, head_sha, check_run_name)
+    body_file = "/tmp/pymcbot-checkrun.json"
+    with open(body_file, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh)
+    return _run_gh(["api", f"repos/{repo}/check-runs", "--input",
+                    body_file])
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(
         description="Aggregate pymc-bot security reports into a "
@@ -235,6 +306,13 @@ def main(argv=None) -> int:
     parser.add_argument("--execute", action="store_true",
                         help="apply labels/comment via gh (default: "
                              "print the plan only)")
+    parser.add_argument("--head-sha", default="",
+                        help="PR head SHA for the authoritative check "
+                             "run (used with --check-run-name)")
+    parser.add_argument("--check-run-name", default="",
+                        help="create an authoritative check run with "
+                             "this name on the PR head (requires "
+                             "--execute and --head-sha)")
     args = parser.parse_args(argv)
 
     reports = {
@@ -251,6 +329,14 @@ def main(argv=None) -> int:
     if args.execute and args.pr_number and args.repo:
         apply_verdict(plan, args.repo, args.pr_number,
                       args.label_security_review, args.label_review)
+        if args.check_run_name and args.head_sha:
+            if not apply_check_run(plan, args.repo, args.head_sha,
+                                   args.check_run_name):
+                # Fail closed: a missing authoritative check must never
+                # look like a passing verdict.
+                print("::error::authoritative check run was not "
+                      "created; failing closed")
+                return 1
     return 0
 
 

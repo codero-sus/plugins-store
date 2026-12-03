@@ -8,32 +8,42 @@
 # plugin source. Nothing is ever uploaded to any external service, and
 # no repository secrets are involved at all.
 #
-# Security model (pull_request_target even without secrets):
-# - Only trusted base-branch code runs. The job checks out the base commit
-#   (which contains the tooling) and NEVER checks out the PR head, so PR
-#   authors cannot weaken or bypass the checks by editing the workflow.
+# This workflow triggers on `pull_request`: GitHub Actions blocks the
+# `pull_request_target` event by default in public repositories (since
+# 2026-12-02), so the pipeline is split in two:
+# - THIS workflow (untrusted: its file comes from the PR) runs the scans
+#   and reports a check on the PR head; it holds read-only permissions.
+# - pymc-bot-verdict.yml is triggered by `workflow_run` when this
+#   workflow completes; its file always comes from the default branch,
+#   so a PR cannot weaken it. It re-runs the full scan set with trusted
+#   default-branch tooling, then labels/comments the PR (never closes)
+#   and publishes the authoritative `pymc-bot security verdict` check
+#   run on the exact PR head SHA.
+#
+# Security model (both workflows):
+# - Only trusted base/default-branch code runs. The job checks out the
+#   base commit (which contains the tooling) and NEVER checks out the
+#   PR head, so PR content cannot weaken or bypass the scans.
 # - The exact PR head is fetched as Git objects and read with
 #   `git ls-tree` / `git cat-file` as inert data: PR content is never
 #   executed, installed, or written to a working tree.
-# - The job runs with read-only permissions, actions are pinned by full
-#   commit SHA, and the fetched head SHA must match the event's head SHA.
+# - The fetched head SHA must match the event's head SHA (fail closed).
+# - Actions are pinned by full commit SHA.
 # - Any failure (format violation, any detection, missing rules, timeout)
 #   fails the job: every check fails closed.
+# - Residual limitation (accepted): because this workflow's file comes
+#   from the PR, a PR could edit it to skip scanning for itself. The
+#   trusted verdict workflow closes that hole: it re-scans with
+#   default-branch code and its check run is the authoritative gate.
 
 name: pymc-bot plugin checks
 
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
 
 permissions:
   contents: read
-  # Minimal write grants for the verdict step only (labels, PR comment,
-  # closing a PR flagged as malicious).  No code or repository content
-  # can be modified; the verdict step runs trusted base-branch code and
-  # only uses sanitized values in comment text.
-  pull-requests: write
-  issues: write
 
 concurrency:
   group: pymc-bot-check-${{ github.event.pull_request.number }}
@@ -232,19 +242,3 @@ jobs:
             exit "$rc"
           fi
 
-      - name: Verdict — label PRs for human security review (never auto-closes)
-        if: ${{ always() && steps.changes.outputs.count != '0' }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GITHUB_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-        run: |
-          set -uo pipefail
-          python3 pymc-bot/tools/verdict.py \
-            --validate /tmp/report-validate.json \
-            --clamav /tmp/report-clamav.json \
-            --yara /tmp/report-yara.json \
-            --behavior /tmp/report-behavior.json \
-            --pr-number "$PR_NUMBER" \
-            --repo "${{ github.repository }}" \
-            --execute

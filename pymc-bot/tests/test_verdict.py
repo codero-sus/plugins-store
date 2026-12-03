@@ -269,6 +269,133 @@ class ExecuteTest(TempRootTestCase):
         self.assertIn("No security verdict", body)
 
 
+class CheckRunTest(TempRootTestCase):
+    """Authoritative check run on the PR head (trusted verdict gate)."""
+
+    def setUp(self):
+        self.calls = []
+
+        def fake_run(*args, **kwargs):
+            self.calls.append(args[0])
+            class P:
+                returncode = 0
+                stderr = b""
+            return P()
+
+        self.patcher = mock.patch.object(vd.subprocess, "run",
+                                         side_effect=fake_run)
+        self.patcher.start()
+        self.addCleanup(self.patcher.stop)
+
+    def test_conclusion_mapping_fails_closed(self):
+        clean = vd.classify(clean_reports())
+        self.assertEqual(vd.check_run_conclusion(clean), "success")
+        for reports, verdict in (
+                (finding_reports(), "security-review-required"),
+                (None, "infra-failure")):
+            plan = vd.classify(
+                reports if reports is not None else {})
+            self.assertEqual(plan["verdict"], verdict)
+            self.assertEqual(vd.check_run_conclusion(plan), "failure")
+        fmt = vd.classify({"validate": {"ok": False}, "clamav": None,
+                           "yara": None, "behavior": None})
+        self.assertEqual(fmt["verdict"], "format-invalid")
+        self.assertEqual(vd.check_run_conclusion(fmt), "failure")
+
+    def test_check_run_payload_is_safe_and_shaped(self):
+        plan = vd.classify(finding_reports())
+        payload = vd.build_check_run_payload(plan, "a" * 40,
+                                             "pymc-bot security verdict")
+        self.assertEqual(payload["name"], "pymc-bot security verdict")
+        self.assertEqual(payload["head_sha"], "a" * 40)
+        self.assertEqual(payload["status"], "completed")
+        self.assertEqual(payload["conclusion"], "failure")
+        self.assertIn("security-review-required", payload["output"]["title"])
+        # Excerpt-free: finding names/severities only, no markdown links.
+        self.assertIn("Win.Trojan.Test", payload["output"]["summary"])
+        self.assertNotIn("[", payload["output"]["summary"])
+        self.assertNotIn("http", payload["output"]["summary"])
+
+    def test_apply_check_run_calls_gh_api_with_input_file(self):
+        plan = vd.classify(clean_reports())
+        ok = vd.apply_check_run(plan, "org/repo", "b" * 40,
+                                "pymc-bot security verdict")
+        self.assertTrue(ok)
+        self.assertEqual(len(self.calls), 1)
+        flat = " ".join(self.calls[0])
+        self.assertIn("api repos/org/repo/check-runs", flat)
+        self.assertIn("--input", flat)
+        body = json.load(open("/tmp/pymcbot-checkrun.json",
+                              encoding="utf-8"))
+        self.assertEqual(body["conclusion"], "success")
+        self.assertEqual(body["head_sha"], "b" * 40)
+
+    def test_invalid_head_sha_is_refused(self):
+        plan = vd.classify(clean_reports())
+        for bad in ("", "short", "z" * 40, "a" * 41):
+            self.calls.clear()
+            ok = vd.apply_check_run(plan, "org/repo", bad,
+                                    "pymc-bot security verdict")
+            self.assertFalse(ok, bad)
+            self.assertEqual(self.calls, [], bad)
+
+    def test_gh_failure_means_check_run_not_created(self):
+        plan = vd.classify(clean_reports())
+
+        def failing_run(*args, **kwargs):
+            class P:
+                returncode = 1
+                stderr = b"boom"
+            return P()
+
+        self.patcher.stop()
+        patcher = mock.patch.object(vd.subprocess, "run",
+                                    side_effect=failing_run)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        ok = vd.apply_check_run(plan, "org/repo", "c" * 40,
+                                "pymc-bot security verdict")
+        self.assertFalse(ok)
+
+
+class MainCheckRunTest(TempRootTestCase):
+    def test_main_creates_check_run_and_fails_closed(self):
+        from pymcbot_testutils import run_main
+        argv = []
+        for name in ("validate", "clamav", "yara", "behavior"):
+            path = self.root / f"{name}.json"
+            path.write_text(json.dumps({"ok": True}))
+            argv += [f"--{name}", str(path)]
+        argv += ["--pr-number", "7", "--repo", "org/repo",
+                 "--head-sha", "d" * 40,
+                 "--check-run-name", "pymc-bot security verdict",
+                 "--execute"]
+        with mock.patch.object(vd.subprocess, "run") as gh_run:
+            gh_run.return_value = type("P", (), {
+                "returncode": 0, "stderr": b""})()
+            code, report, out = run_main(vd, argv)
+            self.assertEqual(code, 0, out)
+            self.assertGreaterEqual(gh_run.call_count, 4)
+
+    def test_main_fails_closed_when_check_run_missing(self):
+        from pymcbot_testutils import run_main
+        argv = []
+        for name in ("validate", "clamav", "yara", "behavior"):
+            path = self.root / f"{name}.json"
+            path.write_text(json.dumps({"ok": True}))
+            argv += [f"--{name}", str(path)]
+        argv += ["--pr-number", "7", "--repo", "org/repo",
+                 "--head-sha", "e" * 40,
+                 "--check-run-name", "pymc-bot security verdict",
+                 "--execute"]
+        with mock.patch.object(vd.subprocess, "run") as gh_run:
+            gh_run.return_value = type("P", (), {
+                "returncode": 1, "stderr": b"nope"})()
+            code, report, out = run_main(vd, argv)
+            self.assertEqual(code, 1, out)
+            self.assertIn("check run was not created", out)
+
+
 class MainDryRunTest(TempRootTestCase):
     def test_main_prints_plan_without_gh_calls(self):
         from pymcbot_testutils import run_main
