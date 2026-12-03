@@ -2,25 +2,39 @@
 """Verdict aggregation for the pymc-bot security pipeline.
 
 Reads the JSON reports written by the validation and scan steps and
-produces (and, with ``--execute``, applies) the pull-request verdict:
+produces (and, with ``--execute``, applies) the pull-request verdict.
+The pipeline **never closes a pull request** — scanner findings can be
+false positives, so only a human maintainer decides the outcome.
 
-- ``malicious``       — any scanner reported detections (ClamAV
-  signatures, YARA rules, or blocked behaviors).  The pull request is
-  labeled ``malicious``, commented with what was flagged, and closed.
-- ``review-required`` — every check ran and nothing malicious was found.
-  The pull request is labeled ``review-required`` and a comment states
-  that no malicious behaviors were found and that maintainer review is
-  required (a clean scan does not prove safety).
+- ``security-review-required`` — one or more scanners reported findings
+  (ClamAV signature, YARA rule, or blocked behavior).  The pull request
+  is labeled ``security-review-required`` and commented with what was
+  flagged (rule/signature names, severities, safe file identifiers
+  only) plus an explicit note that findings **can be false positives**
+  and that a maintainer security review decides the outcome.  The
+  security check itself still fails (the job stays red, fail closed).
+- ``review-required`` — every check ran and nothing malicious was
+  found.  The pull request is labeled ``review-required`` and a comment
+  states that no malicious behaviors were found and that maintainer
+  review is required (a clean scan does not prove safety).
 - ``format-invalid``  — only the submission-format validation failed.
-  Commented; not closed and not labeled malicious.
+  Commented; not labeled a security verdict.
 - ``infra-failure``   — a check crashed, was skipped, or produced no
-  usable report.  Commented; no malware verdict is made.  The job stays
-  red (fail closed) and the PR stays open for a re-run.
+  usable report.  Commented; no security verdict is made.  The job
+  stays red (fail closed) and the PR stays open for a re-run.
+
+With ``--check-run-name`` / ``--head-sha`` the tool additionally
+creates the **authoritative check run** on the PR head SHA (used by the
+trusted default-branch verdict workflow): ``review-required`` maps to a
+success conclusion, every other verdict to failure.  If the check run
+cannot be created the tool exits non-zero — a missing gate must never
+look like a passing verdict.
 
 Only trusted, sanitized values ever reach comment text: rule names,
 signatures, and file paths are restricted to a safe character set and
 length-capped, so PR-controlled content cannot inject markdown, links,
-or commands into PR comments.
+or commands into PR comments — and no source excerpts ever reach the
+comments, because the upstream reports do not contain them.
 """
 
 from __future__ import annotations
@@ -32,12 +46,12 @@ import re
 import subprocess
 import sys
 
-MALICIOUS = "malicious"
+SECURITY_REVIEW = "security-review-required"
 REVIEW_REQUIRED = "review-required"
-DEFAULT_LABEL_MALICIOUS = "malicious"
+DEFAULT_LABEL_SECURITY_REVIEW = "security-review-required"
 DEFAULT_LABEL_REVIEW = "review-required"
-COLOR_MALICIOUS = "B60205"      # dark red
-COLOR_REVIEW = "FBCA04"         # yellow
+COLOR_SECURITY_REVIEW = "D93F0B"   # orange (review escalation, not a verdict)
+COLOR_REVIEW = "FBCA04"            # yellow
 MAX_FLAGGED_ITEMS_IN_COMMENT = 9
 MAX_PREVIEW = 120
 
@@ -66,7 +80,11 @@ def load_report(path):
 
 
 def collect_findings(reports: dict) -> list:
-    """Extract detections/matches/blocked hits as sanitized findings."""
+    """Extract detections/matches/blocked hits as sanitized findings.
+
+    Each finding is (file, kind, rule_or_signature) — never any source
+    excerpt, because the upstream reports do not contain any.
+    """
     findings: list = []
     clamav = reports.get("clamav") or {}
     for det in clamav.get("detections") or []:
@@ -102,14 +120,18 @@ def classify(reports: dict) -> dict:
             items.append(f"- … and {extra} more finding(s); "
                          "see the workflow run logs for details")
         comment = (
-            "This pull request was flagged as malicious by the pymc-bot "
-            "security pipeline and is being closed.\n\n"
-            "**Flagged by the automated scanners:**\n" + "\n".join(items) +
-            "\n\nPlease do not submit malicious content to this "
-            "repository. If you believe this is a false positive, "
-            "contact the maintainers with the workflow run link.")
-        return {"verdict": MALICIOUS, "close": True,
-                "labels": [MALICIOUS], "comment": comment,
+            "The pymc-bot security scanners flagged this pull request "
+            "and the security check **failed**. A maintainer security "
+            "review is required.\n\n"
+            "**Scanner findings:**\n" + "\n".join(items) +
+            "\n\n**Important:** automated findings can be false "
+            "positives. This is not an accusation — the pipeline does "
+            "not close pull requests or judge intent. Please review "
+            "the flagged items with the maintainers; if the content is "
+            "benign, the finding can be resolved as a false positive "
+            "during human review.")
+        return {"verdict": SECURITY_REVIEW, "close": False,
+                "labels": [SECURITY_REVIEW], "comment": comment,
                 "findings": findings}
 
     validate = reports.get("validate")
@@ -117,7 +139,7 @@ def classify(reports: dict) -> dict:
         return {"verdict": "format-invalid", "close": False,
                 "labels": [], "comment": (
                     "The pymc-bot submission format validation failed. "
-                    "This is not a malware verdict: fix the issues "
+                    "This is not a security verdict: fix the issues "
                     "listed in the failed check and push an update."),
                 "findings": []}
 
@@ -126,7 +148,7 @@ def classify(reports: dict) -> dict:
                 "labels": [], "comment": (
                     "The pymc-bot security checks could not complete "
                     "(infrastructure error, missing rule set, or "
-                    "timeout). No malware verdict was made; please "
+                    "timeout). No security verdict was made; please "
                     "re-run the checks."),
                 "findings": []}
 
@@ -135,7 +157,7 @@ def classify(reports: dict) -> dict:
                 "labels": [], "comment": (
                     "One or more pymc-bot security reports were not "
                     "produced (a check was skipped or crashed). No "
-                    "malware verdict was made; please re-run the "
+                    "security verdict was made; please re-run the "
                     "checks."),
                 "findings": []}
 
@@ -152,12 +174,15 @@ def classify(reports: dict) -> dict:
 
     return {"verdict": "infra-failure", "close": False, "labels": [],
             "comment": ("The pymc-bot security checks produced an "
-                        "unexpected result. No malware verdict was "
+                        "unexpected result. No security verdict was "
                         "made; please re-run the checks."),
             "findings": []}
 
 
-def _run_gh(args: list) -> None:
+def _run_gh(args: list) -> bool:
+    """Run one gh command; returns True on success.  Never raises —
+    label/comment application failures are warnings only (they are a
+    best-effort notification layer, not the gate)."""
     try:
         proc = subprocess.run(["gh", *args], stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE, timeout=60)
@@ -165,27 +190,29 @@ def _run_gh(args: list) -> None:
             detail = proc.stderr.decode("utf-8", "replace").strip()
             print(f"::warning::gh {' '.join(args[:3])} failed: "
                   f"{detail[:160]}")
+            return False
+        return True
     except FileNotFoundError:
         print("::warning::gh executable not found; verdict not applied")
+        return False
     except subprocess.TimeoutExpired:
         print("::warning::gh command timed out; verdict not applied")
+        return False
 
 
 def apply_verdict(plan: dict, repo: str, pr_number: int,
-                  label_malicious: str, label_review: str) -> None:
-    """Apply labels/comment/close via gh.  Never raises."""
+                  label_security_review: str, label_review: str) -> None:
+    """Apply labels and the explanatory comment via gh.  Never raises
+    and never closes a pull request."""
     label_map = {
-        MALICIOUS: label_malicious,
+        SECURITY_REVIEW: label_security_review,
         REVIEW_REQUIRED: label_review,
     }
-    if plan["close"]:
-        # Comment and close in one call; closing is the final action.
-        body_file = "/tmp/pymcbot-verdict-comment.md"
-        with open(body_file, "w", encoding="utf-8") as fh:
-            fh.write(plan["comment"])
-        _run_gh(["pr", "close", str(pr_number), "--repo", repo,
-                 "--comment-file", body_file])
-    elif plan["comment"]:
+    colors = {
+        SECURITY_REVIEW: COLOR_SECURITY_REVIEW,
+        REVIEW_REQUIRED: COLOR_REVIEW,
+    }
+    if plan["comment"]:
         body_file = "/tmp/pymcbot-verdict-comment.md"
         with open(body_file, "w", encoding="utf-8") as fh:
             fh.write(plan["comment"])
@@ -193,19 +220,79 @@ def apply_verdict(plan: dict, repo: str, pr_number: int,
                  "--body-file", body_file])
     for verdict_label in plan["labels"]:
         name = label_map.get(verdict_label, verdict_label)
-        color = (COLOR_MALICIOUS if verdict_label == MALICIOUS
-                 else COLOR_REVIEW)
-        # Ensure the label exists, then apply it.  Existing labels are
-        # left untouched (create --force updates only on conflict).
+        color = colors.get(verdict_label, "CCCCCC")
+        # Ensure the label exists, then apply it with `gh pr edit
+        # --add-label` (there is no `gh pr label` command).  Existing
+        # labels are left untouched (create --force updates only on
+        # conflict).
         _run_gh(["label", "create", name, "--repo", repo,
                  "--color", color, "--force"])
-        _run_gh(["pr", "label", str(pr_number), name, "--repo", repo])
+        _run_gh(["pr", "edit", str(pr_number), "--repo", repo,
+                 "--add-label", name])
+
+
+# The authoritative check run name (created by the trusted verdict
+# workflow on the exact PR head SHA; see pymc-bot-verdict.yml).
+CHECK_RUN_TITLE_PREFIX = "pymc-bot security verdict"
+
+# Verdict -> check-run conclusion.  Only a clean review-required
+# verdict counts as success; every other verdict fails closed.
+CHECK_RUN_CONCLUSIONS = {
+    REVIEW_REQUIRED: "success",
+    SECURITY_REVIEW: "failure",
+    "format-invalid": "failure",
+    "infra-failure": "failure",
+}
+
+
+def check_run_conclusion(plan: dict) -> str:
+    """Map a verdict plan to the authoritative check-run conclusion."""
+    return CHECK_RUN_CONCLUSIONS.get(plan["verdict"], "failure")
+
+
+def build_check_run_payload(plan: dict, head_sha: str,
+                            check_run_name: str) -> dict:
+    """Build the create-check-run request body.  The title and summary
+    contain only the verdict name and sanitized finding text — never
+    any source excerpt."""
+    return {
+        "name": check_run_name or CHECK_RUN_TITLE_PREFIX,
+        "head_sha": head_sha,
+        "status": "completed",
+        "conclusion": check_run_conclusion(plan),
+        "output": {
+            "title": f"{CHECK_RUN_TITLE_PREFIX}: {plan['verdict']}",
+            "summary": plan["comment"] or plan["verdict"],
+        },
+    }
+
+
+def apply_check_run(plan: dict, repo: str, head_sha: str,
+                    check_run_name: str = "") -> bool:
+    """Create the authoritative check run on the PR head SHA.
+
+    This is the fail-closed signal a branch-protection rule can require:
+    the PR cannot merge while it is missing or failed.  Returns whether
+    the check run was created; the caller exits non-zero otherwise so a
+    missing gate is always visible.
+    """
+    if not head_sha or not re.fullmatch(r"[0-9a-f]{40}", head_sha):
+        print("::error::refusing to create a check run for an invalid "
+              "head SHA")
+        return False
+    payload = build_check_run_payload(plan, head_sha, check_run_name)
+    body_file = "/tmp/pymcbot-checkrun.json"
+    with open(body_file, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh)
+    return _run_gh(["api", f"repos/{repo}/check-runs", "--input",
+                    body_file])
 
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(
         description="Aggregate pymc-bot security reports into a "
-                    "pull-request verdict (labels/comment/close).")
+                    "pull-request verdict (labels + explanatory "
+                    "comment; never closes a PR).")
     parser.add_argument("--validate", help="path to validate.py report")
     parser.add_argument("--clamav", help="path to clamav_scan.py report")
     parser.add_argument("--yara", help="path to yara_scan.py report")
@@ -213,12 +300,19 @@ def main(argv=None) -> int:
     parser.add_argument("--pr-number", type=int, default=0)
     parser.add_argument("--repo",
                         default=os.environ.get("GITHUB_REPOSITORY", ""))
-    parser.add_argument("--label-malicious",
-                        default=DEFAULT_LABEL_MALICIOUS)
+    parser.add_argument("--label-security-review",
+                        default=DEFAULT_LABEL_SECURITY_REVIEW)
     parser.add_argument("--label-review", default=DEFAULT_LABEL_REVIEW)
     parser.add_argument("--execute", action="store_true",
-                        help="apply labels/comment/close via gh (default: "
+                        help="apply labels/comment via gh (default: "
                              "print the plan only)")
+    parser.add_argument("--head-sha", default="",
+                        help="PR head SHA for the authoritative check "
+                             "run (used with --check-run-name)")
+    parser.add_argument("--check-run-name", default="",
+                        help="create an authoritative check run with "
+                             "this name on the PR head (requires "
+                             "--execute and --head-sha)")
     args = parser.parse_args(argv)
 
     reports = {
@@ -229,13 +323,20 @@ def main(argv=None) -> int:
     }
     plan = classify(reports)
     print(json.dumps({"verdict": plan["verdict"],
-                      "close": plan["close"],
                       "labels": plan["labels"],
                       "findings": plan["findings"]}, indent=2,
                      sort_keys=True))
     if args.execute and args.pr_number and args.repo:
         apply_verdict(plan, args.repo, args.pr_number,
-                      args.label_malicious, args.label_review)
+                      args.label_security_review, args.label_review)
+        if args.check_run_name and args.head_sha:
+            if not apply_check_run(plan, args.repo, args.head_sha,
+                                   args.check_run_name):
+                # Fail closed: a missing authoritative check must never
+                # look like a passing verdict.
+                print("::error::authoritative check run was not "
+                      "created; failing closed")
+                return 1
     return 0
 
 

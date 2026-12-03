@@ -7,7 +7,9 @@ string value inside them is staged alongside the raw files, then
 ``freshclam`` + ``clamscan`` run over the staging directory with current
 signatures and hard resource bounds.  Encrypted archives and any detection
 fail the run; scanner errors and timeouts fail closed.  No file is ever
-silently skipped.
+silently skipped.  Reports contain only signature names and safe file
+identifiers — no file content, staging paths, or scanner log text is
+printed or stored in the JSON report.
 
 Exit codes: 0 = clean (or nothing to scan), 1 = detections / failure
 conditions, 2 = internal/usage error.
@@ -200,14 +202,15 @@ def scan(source, selected, *, clamscan_bin, freshclam_bin, database,
         lookup = {name: label for name, label in staged}
         prefix = staging_dir.rstrip("/") + "/"
         for det in detections:
-            staging_path = det.get("staging_path", "")
+            staging_path = det.pop("staging_path", "")
             if staging_path.startswith(prefix):
-                det["staging_file"] = staging_path[len(prefix):]
-                det["file"] = lookup.get(det["staging_file"],
-                                         det["staging_file"])
+                staging_file = staging_path[len(prefix):]
+                det["file"] = lookup.get(staging_file, staging_file)
             else:
-                det["staging_file"] = staging_path
                 det["file"] = staging_path
+            # Report only the signature name and the safe file id;
+            # never include staging paths, log text, or file content.
+            det.pop("staging_file", None)
 
         errors: list = []
         if exit_code == 1 and not detections:

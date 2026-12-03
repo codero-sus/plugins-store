@@ -131,6 +131,23 @@ class DetectionTest(YaraCase):
         self.assertEqual(code, 1, out)
         self.assertEqual(len(report["matches"]), 1)
 
+    def test_report_never_contains_plugin_content_or_staging_path(self):
+        from pymcbot_testutils import write_file
+        marker = "YARAMARKER-no-print-7kQ"
+        write_file(self.root, "pymc-bot/alice/greeter/x.pymcbot",
+                   json.dumps({"source": f"payload = '{marker}'; "
+                                          "print('sourced text here')"
+                               }).encode())
+        os.environ["FAKE_YARA_MODE"] = "detect"
+        code, report, out = self.run_scan()
+        self.assertEqual(code, 1, out)
+        self.assertNotIn(marker, out)
+        self.assertNotIn("payload =", out)
+        self.assertNotIn("sourced text", out)
+        self.assertNotIn("/tmp/pymcbot-yara-", out)
+        for match in report["matches"]:
+            self.assertEqual(set(match.keys()), {"rule", "file"})
+
     def test_decoded_source_detection_fails_closed(self):
         os.environ["FAKE_YARA_MODE"] = "detect-decoded"
         code, report, out = self.run_scan()
