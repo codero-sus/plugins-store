@@ -166,6 +166,7 @@ class VerdictWorkflowSecurityTest(unittest.TestCase):
         self.assertIn("pull-requests: write", self.text)
         self.assertIn("issues: write", self.text)
         self.assertIn("checks: write", self.text)
+        self.assertIn("statuses: write", self.text)
         # No code/content or administration write access, ever.
         self.assertNotIn("contents: write", self.text)
         self.assertNotIn("administration: write", self.text)
@@ -178,19 +179,32 @@ class VerdictWorkflowSecurityTest(unittest.TestCase):
                          self.text)
 
     def test_run_is_mapped_to_a_pr_and_fails_closed(self):
-        # The run head SHA is validated, the PR is resolved via the
-        # event, the API, or an open-PR search, and unmappable runs
-        # fail closed.
+        # The run SHA is validated; the PR is resolved via the trusted
+        # event payload (same-repo), the run's head repo+branch (forks),
+        # or an open-PR search — unmappable runs fail closed.
         self.assertIn("could not map the triggering run to a pull request",
                       self.text)
         self.assertIn(".pull_requests[0].number", self.text)
-        self.assertIn("commits/$HEAD_SHA/pulls", self.text)
-        self.assertIn('select(.headRefOid == \\"$HEAD_SHA\\")', self.text)
+        self.assertIn(".head_repository.owner.login", self.text)
+        self.assertIn("pulls?head=$FORK_OWNER:$HEAD_BRANCH", self.text)
+        self.assertIn('select(.headRefOid == \\"$RUN_SHA\\")', self.text)
 
-    def test_stale_verdicts_are_skipped(self):
-        # If the PR head moved on, the stale verdict must not fire.
-        self.assertIn('[ "$PR_HEAD" != "$HEAD_SHA" ]', self.text)
+    def test_run_sha_is_merge_commit_aware_and_stale_checked(self):
+        # pull_request-triggered runs carry the PR's merge-commit SHA,
+        # so staleness compares against the current head OR the current
+        # merge commit; anything else is skipped.
+        self.assertIn("merge-commit SHA", self.text)
+        self.assertIn('.merge_commit_sha', self.text)
+        self.assertIn('[ "$RUN_SHA" != "$PR_HEAD" ]', self.text)
+        self.assertIn('[ "$RUN_SHA" != "$MERGE_SHA" ]', self.text)
         self.assertIn("skip=stale", self.text)
+
+    def test_unrelated_prs_get_explicit_successful_verdict(self):
+        # PRs without pymc-bot/ changes are never scanned but still
+        # receive the authoritative passing artifacts.
+        self.assertIn("--not-applicable", self.text)
+        self.assertIn("steps.changes.outputs.count == '0'", self.text)
+        self.assertIn('not applicable (no pymc-bot/ changes', self.text)
 
     def test_head_and_base_shas_validated(self):
         self.assertIn('[[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]', self.text)
@@ -262,8 +276,8 @@ class VerdictWorkflowSecurityTest(unittest.TestCase):
         # referenced in both.
         self.assertIn("a PR could edit it to skip scanning",
                       WORKFLOW_PATH.read_text(encoding="utf-8"))
-        self.assertIn("fake it by editing its own workflow",
-                      self.text)
+        self.assertIn("a PR cannot fake them by", self.text)
+        self.assertIn("editing its own workflow", self.text)
         self.assertIn("pymc-bot-check.yml", self.text)
 
 

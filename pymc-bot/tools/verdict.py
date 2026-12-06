@@ -24,11 +24,23 @@ false positives, so only a human maintainer decides the outcome.
   stays red (fail closed) and the PR stays open for a re-run.
 
 With ``--check-run-name`` / ``--head-sha`` the tool additionally
-creates the **authoritative check run** on the PR head SHA (used by the
-trusted default-branch verdict workflow): ``review-required`` maps to a
-success conclusion, every other verdict to failure.  If the check run
-cannot be created the tool exits non-zero — a missing gate must never
-look like a passing verdict.
+creates the **authoritative verdict artifacts** on the PR head SHA
+(used by the trusted default-branch verdict workflow):
+
+- a check run named after ``--check-run-name`` (``review-required``
+  maps to a success conclusion, every other verdict to failure), and
+- a **commit status** with the same context name.
+
+The commit status is the reliable required-check signal (statuses are
+not part of check suites); the check run gives the verdict a visible
+place in the PR's checks tab.  If either artifact cannot be created the
+tool exits non-zero — a missing gate must never look like a passing
+verdict.
+
+With ``--not-applicable`` the tool creates the same two artifacts with
+a success conclusion for pull requests that change nothing under
+``pymc-bot/`` (nothing is scanned for them), so the check can be
+required on every PR without blocking unrelated ones.
 
 Only trusted, sanitized values ever reach comment text: rule names,
 signatures, and file paths are restricted to a safe character set and
@@ -269,23 +281,93 @@ def build_check_run_payload(plan: dict, head_sha: str,
 
 def apply_check_run(plan: dict, repo: str, head_sha: str,
                     check_run_name: str = "") -> bool:
-    """Create the authoritative check run on the PR head SHA.
+    """Create the authoritative verdict artifacts on the PR head SHA:
+    a check run and a commit status with the same context name.
 
-    This is the fail-closed signal a branch-protection rule can require:
-    the PR cannot merge while it is missing or failed.  Returns whether
-    the check run was created; the caller exits non-zero otherwise so a
-    missing gate is always visible.
+    This is the fail-closed signal a branch-protection rule or ruleset
+    can require: the artifacts are created only by trusted code, so a
+    PR cannot fake them by editing its own workflow.  Returns whether
+    BOTH were created; the caller exits non-zero otherwise so a missing
+    gate is always visible.
     """
     if not head_sha or not re.fullmatch(r"[0-9a-f]{40}", head_sha):
         print("::error::refusing to create a check run for an invalid "
               "head SHA")
         return False
+    name = check_run_name or CHECK_RUN_TITLE_PREFIX
     payload = build_check_run_payload(plan, head_sha, check_run_name)
     body_file = "/tmp/pymcbot-checkrun.json"
     with open(body_file, "w", encoding="utf-8") as fh:
         json.dump(payload, fh)
-    return _run_gh(["api", f"repos/{repo}/check-runs", "--input",
+    check_ok = _run_gh(["api", f"repos/{repo}/check-runs", "--input",
+                        body_file])
+    # The commit status is the reliable required-status-check signal:
+    # statuses live outside check suites, so GitHub's "latest check
+    # suite per workflow" evaluation cannot drop them.
+    status_ok = _apply_commit_status(
+        repo, head_sha, name, check_run_conclusion(plan),
+        f"verdict: {plan['verdict']}")
+    return check_ok and status_ok
+
+
+def _apply_commit_status(repo: str, sha: str, context: str, state: str,
+                         description: str) -> bool:
+    """Create a commit status (state: success/failure) on ``sha``."""
+    payload = {
+        "state": state,
+        "context": context or CHECK_RUN_TITLE_PREFIX,
+        "description": sanitize(description, 130),
+    }
+    body_file = "/tmp/pymcbot-status.json"
+    with open(body_file, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh)
+    return _run_gh(["api", f"repos/{repo}/statuses/{sha}", "--input",
                     body_file])
+
+
+NOT_APPLICABLE_SUMMARY = (
+    "No files under `pymc-bot/` were changed in this pull request, so "
+    "no plugin scan was performed (other directories are never "
+    "scanned). The authoritative verdict is recorded as passing so "
+    "this check can be required on every pull request without blocking "
+    "unrelated ones.")
+
+
+def build_not_applicable_payload(head_sha: str,
+                                 check_run_name: str) -> dict:
+    """Check-run body for PRs that change nothing under pymc-bot/."""
+    return {
+        "name": check_run_name or CHECK_RUN_TITLE_PREFIX,
+        "head_sha": head_sha,
+        "status": "completed",
+        "conclusion": "success",
+        "output": {
+            "title": f"{CHECK_RUN_TITLE_PREFIX}: not applicable",
+            "summary": NOT_APPLICABLE_SUMMARY,
+        },
+    }
+
+
+def apply_not_applicable(repo: str, head_sha: str,
+                         check_run_name: str = "") -> bool:
+    """Record an explicit passing verdict for PRs without pymc-bot/
+    changes (check run + commit status, both success).  No scan runs
+    for such PRs; nothing outside pymc-bot/ is ever scanned."""
+    if not head_sha or not re.fullmatch(r"[0-9a-f]{40}", head_sha):
+        print("::error::refusing to create a check run for an invalid "
+              "head SHA")
+        return False
+    name = check_run_name or CHECK_RUN_TITLE_PREFIX
+    payload = build_not_applicable_payload(head_sha, check_run_name)
+    body_file = "/tmp/pymcbot-checkrun.json"
+    with open(body_file, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh)
+    check_ok = _run_gh(["api", f"repos/{repo}/check-runs", "--input",
+                        body_file])
+    status_ok = _apply_commit_status(
+        repo, head_sha, name, "success",
+        "not applicable: no pymc-bot/ changes")
+    return check_ok and status_ok
 
 
 def main(argv=None) -> int:
@@ -313,7 +395,28 @@ def main(argv=None) -> int:
                         help="create an authoritative check run with "
                              "this name on the PR head (requires "
                              "--execute and --head-sha)")
+    parser.add_argument("--not-applicable", action="store_true",
+                        help="record an explicit passing verdict for a "
+                             "PR that changes nothing under pymc-bot/ "
+                             "(no scan; requires --execute, "
+                             "--head-sha, --check-run-name)")
     args = parser.parse_args(argv)
+
+    if args.not_applicable:
+        if not (args.execute and args.repo and args.head_sha):
+            print("::error::--not-applicable requires --execute, "
+                  "--repo and --head-sha")
+            return 1
+        created = apply_not_applicable(args.repo, args.head_sha,
+                                       args.check_run_name)
+        print(json.dumps({"verdict": "not-applicable",
+                          "artifacts_created": created},
+                         indent=2, sort_keys=True))
+        if not created:
+            print("::error::authoritative check run was not created; "
+                  "failing closed")
+            return 1
+        return 0
 
     reports = {
         "validate": load_report(args.validate),

@@ -148,9 +148,14 @@ two workflows:
   default-branch tooling against the exact PR head (fetched as inert
   Git objects, re-verified SHA), then applies the verdict: labels +
   explanatory PR comment (**never closes**), and creates the
-  authoritative **`pymc-bot security verdict`** check run on the PR
-  head SHA — the fail-closed gate a branch-protection rule can require,
-  because only trusted code can create it.
+  authoritative **`pymc-bot security verdict`** artifacts (check run +
+  commit status) on the PR head SHA — the fail-closed gate a
+  branch-protection rule or ruleset can require, because only trusted
+  code can create them.
+- **PRs that change nothing under `pymc-bot/` are never scanned** (no
+  other directory is ever touched) but still receive an explicit
+  successful `pymc-bot security verdict` ("not applicable") — so the
+  check can be required on every PR without blocking unrelated ones.
 
 Both workflows do real work **only when the PR changes files under
 `pymc-bot/`**; otherwise they pass without scanning anything, so PRs
@@ -293,22 +298,43 @@ required check would leave unmatched PRs mergeable forever):
 2. Enable **Require status checks to pass before merging**, and add:
 
    ```
-   pymc-bot plugin checks / pymc-bot format validation & antivirus checks
+   pymc-bot security verdict
    ```
 
-   (the workflow name `/` job name as it appears on the PR Checks page).
-   The underlying required-check *context* is the job name
-   `pymc-bot format validation & antivirus checks` — use exactly that
-   string when configuring via the REST API.
+   That is the context of the **authoritative verdict artifacts** (a
+   check run and a commit status, both created by the trusted
+   default-branch workflow `pymc-bot-verdict.yml`). The commit status is
+   the reliable required-check signal (statuses are not part of check
+   suites). The PR-facing scan check
+   `pymc-bot format validation & antivirus checks` is optional to
+   require as well; the verdict workflow re-runs the full scan set, so
+   the verdict alone is sufficient.
 3. Recommended companions: **Require a pull request before merging**
    (≥1 approval), **block force pushes and deletions**, and optionally a
    `CODEOWNERS` entry such as `pymc-bot/ @codero-sus` so submissions need
    an owner review.
+4. Recommended hardening: **Settings → Actions → General → Workflow
+   permissions → Read repository contents** (read-only default
+   GITHUB_TOKEN). This caps PR-triggered workflows' tokens at read-only,
+   so a malicious PR cannot use its (PR-editable) workflow to forge
+   check runs or commit statuses.
 
 With this in place: PRs touching `pymc-bot/` must pass validation,
-ClamAV, YARA, and behavioral analysis; PRs touching only other
-directories still run the workflow but pass immediately (nothing is
-scanned).
+ClamAV, YARA, and behavioral analysis — the verdict artifacts are
+created by trusted code only after those scans succeed or a human-review
+verdict is recorded (findings fail the gate; only humans approve the
+PR). PRs touching only other directories are never scanned and receive
+an explicit passing `pymc-bot security verdict` ("not applicable"), so
+requiring the check globally never blocks unrelated PRs. Stale verdicts
+(PR moved on since the scan) are skipped and re-reported by the fresh
+run; a verdict is published only for the PR's exact current head.
+
+**Residual risks to know about:** (1) if an admin grants PR workflows
+write-level default GITHUB_TOKEN permissions, a PR-editable workflow
+could forge same-named check runs/statuses — that is why the read-only
+default (step 4) is recommended; (2) fork PRs whose workflows are
+awaiting maintainer approval report no check and stay blocked until
+approved (fail closed).
 
 ## 9. Running the tools locally
 

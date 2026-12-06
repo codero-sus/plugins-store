@@ -321,7 +321,8 @@ class CheckRunTest(TempRootTestCase):
         ok = vd.apply_check_run(plan, "org/repo", "b" * 40,
                                 "pymc-bot security verdict")
         self.assertTrue(ok)
-        self.assertEqual(len(self.calls), 1)
+        # Check run + commit status (the reliable required-check signal).
+        self.assertEqual(len(self.calls), 2)
         flat = " ".join(self.calls[0])
         self.assertIn("api repos/org/repo/check-runs", flat)
         self.assertIn("--input", flat)
@@ -329,14 +330,67 @@ class CheckRunTest(TempRootTestCase):
                               encoding="utf-8"))
         self.assertEqual(body["conclusion"], "success")
         self.assertEqual(body["head_sha"], "b" * 40)
+        status_flat = " ".join(self.calls[1])
+        self.assertIn("api repos/org/repo/statuses/" + "b" * 40, status_flat)
+        status = json.load(open("/tmp/pymcbot-status.json",
+                                encoding="utf-8"))
+        self.assertEqual(status["state"], "success")
+        self.assertEqual(status["context"], "pymc-bot security verdict")
+
+    def test_failing_commit_status_fails_closed(self):
+        plan = vd.classify(clean_reports())
+        seen = []
+
+        def selective_run(*args, **kwargs):
+            seen.append(args[0])
+            class P:
+                returncode = 0 if "check-runs" in args[0][2] else 1
+                stderr = b"boom"
+            return P()
+
+        self.patcher.stop()
+        patcher = mock.patch.object(vd.subprocess, "run",
+                                    side_effect=selective_run)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        ok = vd.apply_check_run(plan, "org/repo", "f" * 40,
+                                "pymc-bot security verdict")
+        self.assertFalse(ok)  # status missing -> gate not created
+
+    def test_not_applicable_payload_is_success_and_static(self):
+        payload = vd.build_not_applicable_payload("a" * 40,
+                                                  "pymc-bot security verdict")
+        self.assertEqual(payload["conclusion"], "success")
+        self.assertEqual(payload["head_sha"], "a" * 40)
+        self.assertIn("not applicable", payload["output"]["title"])
+        # Static, PR-independent text; no excerpts by construction.
+        self.assertIn("no plugin scan was performed",
+                      payload["output"]["summary"])
+
+    def test_not_applicable_creates_both_artifacts(self):
+        ok = vd.apply_not_applicable("org/repo", "c" * 40,
+                                     "pymc-bot security verdict")
+        self.assertTrue(ok)
+        self.assertEqual(len(self.calls), 2)
+        self.assertIn("check-runs", " ".join(self.calls[0]))
+        self.assertIn("statuses/" + "c" * 40, " ".join(self.calls[1]))
+        body = json.load(open("/tmp/pymcbot-checkrun.json",
+                              encoding="utf-8"))
+        self.assertEqual(body["conclusion"], "success")
+        status = json.load(open("/tmp/pymcbot-status.json",
+                                encoding="utf-8"))
+        self.assertEqual(status["state"], "success")
 
     def test_invalid_head_sha_is_refused(self):
         plan = vd.classify(clean_reports())
         for bad in ("", "short", "z" * 40, "a" * 41):
             self.calls.clear()
-            ok = vd.apply_check_run(plan, "org/repo", bad,
-                                    "pymc-bot security verdict")
-            self.assertFalse(ok, bad)
+            self.assertFalse(
+                vd.apply_check_run(plan, "org/repo", bad,
+                                   "pymc-bot security verdict"), bad)
+            self.assertFalse(
+                vd.apply_not_applicable("org/repo", bad,
+                                        "pymc-bot security verdict"), bad)
             self.assertEqual(self.calls, [], bad)
 
     def test_gh_failure_means_check_run_not_created(self):
@@ -355,6 +409,9 @@ class CheckRunTest(TempRootTestCase):
         self.addCleanup(patcher.stop)
         ok = vd.apply_check_run(plan, "org/repo", "c" * 40,
                                 "pymc-bot security verdict")
+        self.assertFalse(ok)
+        ok = vd.apply_not_applicable("org/repo", "c" * 40,
+                                     "pymc-bot security verdict")
         self.assertFalse(ok)
 
 
@@ -375,7 +432,8 @@ class MainCheckRunTest(TempRootTestCase):
                 "returncode": 0, "stderr": b""})()
             code, report, out = run_main(vd, argv)
             self.assertEqual(code, 0, out)
-            self.assertGreaterEqual(gh_run.call_count, 4)
+            # comment + label create + pr edit + check run + commit status
+            self.assertGreaterEqual(gh_run.call_count, 5)
 
     def test_main_fails_closed_when_check_run_missing(self):
         from pymcbot_testutils import run_main
@@ -394,6 +452,26 @@ class MainCheckRunTest(TempRootTestCase):
             code, report, out = run_main(vd, argv)
             self.assertEqual(code, 1, out)
             self.assertIn("check run was not created", out)
+
+    def test_main_not_applicable_creates_artifacts(self):
+        from pymcbot_testutils import run_main
+        argv = ["--not-applicable", "--repo", "org/repo",
+                "--head-sha", "9" * 40,
+                "--check-run-name", "pymc-bot security verdict",
+                "--execute"]
+        with mock.patch.object(vd.subprocess, "run") as gh_run:
+            gh_run.return_value = type("P", (), {
+                "returncode": 0, "stderr": b""})()
+            code, report, out = run_main(vd, argv)
+            self.assertEqual(code, 0, out)
+            self.assertIn("not-applicable", out)
+            self.assertEqual(gh_run.call_count, 2)
+
+    def test_main_not_applicable_fails_closed_without_args(self):
+        from pymcbot_testutils import run_main
+        code, report, out = run_main(vd, ["--not-applicable"])
+        self.assertEqual(code, 1, out)
+        self.assertIn("requires --execute", out)
 
 
 class MainDryRunTest(TempRootTestCase):

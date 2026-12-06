@@ -9,10 +9,16 @@
 #   repository's default branch, so a PR can never weaken it. It re-runs
 #   the full scan set with trusted default-branch tooling, then posts
 #   the verdict: labels + explanatory PR comment (never closes) and the
-#   authoritative `pymc-bot security verdict` check run on the exact PR
-#   head SHA. That check run is the fail-closed gate a branch-protection
-#   rule can require: it is created only by trusted code, so a PR cannot
-#   fake it by editing its own workflow.
+#   authoritative `pymc-bot security verdict` artifacts (check run +
+#   commit status) on the exact current PR head SHA. They are the
+#   fail-closed gate a branch-protection rule or ruleset can require:
+#   they are created only by trusted code, so a PR cannot fake them by
+#   editing its own workflow.
+# - PRs that change nothing under pymc-bot/ are never scanned (other
+#   directories are out of scope) and receive an explicit successful
+#   `pymc-bot security verdict` check run + commit status, so the check
+#   can be required on every pull request without blocking unrelated
+#   ones.
 #
 # Security model:
 # - Only trusted default-branch code runs with write permissions. The
@@ -21,9 +27,9 @@
 # - The exact PR head is fetched as Git objects and read with
 #   `git ls-tree` / `git cat-file` as inert data: PR content is never
 #   executed, installed, or written to a working tree.
-# - The scanned head SHA must match the triggering run's head SHA AND
-#   the PR's current head; stale results are skipped (a fresh run
-#   re-reports).
+# - The triggering run's SHA (the PR's merge-commit SHA for
+#   pull_request runs) must still match the PR's current head or merge
+#   commit; stale results are skipped (a fresh run re-reports).
 # - The fetched head SHA is re-verified after fetch (fail closed).
 # - Actions are pinned by full commit SHA.
 # - Reports never contain source excerpts; only rule/signature names,
@@ -43,12 +49,13 @@ on:
 permissions:
   contents: read
   # Write grants are needed only for the verdict notifications and the
-  # authoritative check run (labels, PR comment, check run). Only
-  # trusted default-branch code runs with these permissions; PR content
-  # is data, never code.
+  # authoritative artifacts (labels, PR comment, check run, commit
+  # status). Only trusted default-branch code runs with these
+  # permissions; PR content is data, never code.
   pull-requests: write
   issues: write
   checks: write
+  statuses: write
 
 concurrency:
   group: pymc-bot-verdict-${{ github.event.workflow_run.id }}
@@ -84,33 +91,52 @@ jobs:
           EVENT_JSON: ${{ toJSON(github.event.workflow_run) }}
         run: |
           set -euo pipefail
-          HEAD_SHA="$(printf '%s' "$EVENT_JSON" | jq -r '.head_sha // empty')"
-          [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::unexpected workflow_run head SHA format"; exit 1; }
+          # For pull_request-triggered runs, the run's head SHA is the
+          # PR's merge-commit SHA (refs/pull/N/merge), not the PR head.
+          # It is set by GitHub, so a PR cannot forge it.
+          RUN_SHA="$(printf '%s' "$EVENT_JSON" | jq -r '.head_sha // empty')"
+          [[ "$RUN_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::unexpected workflow_run head SHA format"; exit 1; }
+          # Same-repo PRs: the event payload lists the pull request.
           PR_NUMBER="$(printf '%s' "$EVENT_JSON" | jq -r '.pull_requests[0].number // empty')"
           if [ -z "$PR_NUMBER" ]; then
-            PR_NUMBER="$(gh api "repos/$REPO/commits/$HEAD_SHA/pulls" --jq '.[0].number // empty' || true)"
+            # Fork PRs: pull_requests is empty. Map via the run's head
+            # repository + branch (works even when the fork disappears,
+            # because both fields come from the trusted event payload).
+            FORK_OWNER="$(printf '%s' "$EVENT_JSON" | jq -r '.head_repository.owner.login // empty')"
+            HEAD_BRANCH="$(printf '%s' "$EVENT_JSON" | jq -r '.head_branch // empty')"
+            if [ -n "$FORK_OWNER" ] && [ -n "$HEAD_BRANCH" ]; then
+              PR_NUMBER="$(gh api "repos/$REPO/pulls?head=$FORK_OWNER:$HEAD_BRANCH&state=open" \
+                --jq "[.[] | select(.head.sha == \"$RUN_SHA\" or .merge_commit_sha == \"$RUN_SHA\")][0].number // empty" || true)"
+            fi
           fi
           if [ -z "$PR_NUMBER" ]; then
+            # Last resort: an open PR whose head commit is the scanned
+            # SHA (head-SHA semantics; finds PRs from forks as well).
             PR_NUMBER="$(gh pr list --repo "$REPO" --state open \
               --json number,headRefOid \
-              --jq ".[] | select(.headRefOid == \"$HEAD_SHA\") | .number" | head -n1)"
+              --jq ".[] | select(.headRefOid == \"$RUN_SHA\") | .number" | head -n1 || true)"
           fi
           if [ -z "$PR_NUMBER" ]; then
             echo "::error::could not map the triggering run to a pull request; failing closed"
             exit 1
           fi
-          SHAS="$(gh api "repos/$REPO/pulls/$PR_NUMBER" --jq '.head.sha + " " + .base.sha')"
-          PR_HEAD="${SHAS%% *}"
-          PR_BASE="${SHAS##* }"
+          PR_JSON="$(gh api "repos/$REPO/pulls/$PR_NUMBER")"
+          PR_HEAD="$(printf '%s' "$PR_JSON" | jq -r '.head.sha')"
+          PR_BASE="$(printf '%s' "$PR_JSON" | jq -r '.base.sha')"
+          MERGE_SHA="$(printf '%s' "$PR_JSON" | jq -r '.merge_commit_sha // ""')"
           [[ "$PR_HEAD" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::unexpected PR head SHA format"; exit 1; }
           [[ "$PR_BASE" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::unexpected PR base SHA format"; exit 1; }
-          if [ "$PR_HEAD" != "$HEAD_SHA" ]; then
+          # Stale check: the scanned SHA must be the PR's current head
+          # commit or its current merge commit. Otherwise the PR moved
+          # on since the scan; skip (a fresh run re-reports the new
+          # head) rather than verdicting a superseded commit.
+          if [ "$RUN_SHA" != "$PR_HEAD" ] && [ "$RUN_SHA" != "$MERGE_SHA" ]; then
             echo "The pull request moved on since the scan run; skipping the stale verdict (a fresh run will re-report)."
             echo "skip=stale" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           echo "pr_number=$PR_NUMBER" >> "$GITHUB_OUTPUT"
-          echo "head_sha=$HEAD_SHA" >> "$GITHUB_OUTPUT"
+          echo "head_sha=$PR_HEAD" >> "$GITHUB_OUTPUT"
           echo "base_sha=$PR_BASE" >> "$GITHUB_OUTPUT"
 
       - name: Fetch the exact PR head as inert Git objects and list changed pymc-bot/ files
@@ -139,6 +165,23 @@ jobs:
           if [ "$COUNT" -eq 0 ]; then
             echo "This pull request does not touch pymc-bot/; no verdict is posted and the PR stays unblocked."
           fi
+
+      - name: Verdict — not applicable (no pymc-bot/ changes; nothing scanned)
+        if: ${{ steps.resolve.outputs.head_sha != '' && steps.changes.outputs.count == '0' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # PRs that do not touch pymc-bot/ are never scanned, but they
+          # still receive the explicit successful authoritative check
+          # (check run + commit status), so the check can be required
+          # globally without blocking unrelated PRs.
+          python3 pymc-bot/tools/verdict.py \
+            --not-applicable \
+            --repo "${{ github.repository }}" \
+            --head-sha "${{ steps.resolve.outputs.head_sha }}" \
+            --check-run-name "pymc-bot security verdict" \
+            --execute
 
       - name: Validate pymc-bot submission format at the PR head
         if: ${{ steps.resolve.outputs.head_sha != '' && steps.changes.outputs.count != '0' }}
