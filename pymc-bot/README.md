@@ -131,11 +131,35 @@ tree of a PR head and rejects:
   `publisher.json`, `plugin.json`, the declared artifact, or reserved
   infrastructure (`README.md`, `.gitkeep`, `tools/`, `tests/`).
 
-## 6. CI checks (`.github/workflows/pymc-bot-check.yml`)
+## 6. CI checks (`.github/workflows/pymc-bot-check.yml` + `.github/workflows/pymc-bot-verdict.yml`)
 
-The workflow runs on every pull request (so it can be a required check)
-but does real work **only when the PR changes files under `pymc-bot/`**;
-otherwise it exits successfully without scanning anything.
+GitHub Actions blocks the `pull_request_target` event by default in
+public repositories (since 2026-12-02), so the pipeline is split across
+two workflows:
+
+- **`pymc-bot-check.yml`** — triggers on `pull_request`, strictly
+  **read-only** (`contents: read`). It performs the actual scans and
+  reports a check on the PR head. Its own file comes from the PR, so a
+  PR could in principle edit it to skip scanning for itself; the
+  trusted verdict workflow below closes that hole.
+- **`pymc-bot-verdict.yml`** — triggers on `workflow_run` when the scan
+  workflow completes. Its file always comes from the **default branch**
+  (a PR can never weaken it). It re-runs the full scan set with trusted
+  default-branch tooling against the exact PR head (fetched as inert
+  Git objects, re-verified SHA), then applies the verdict: labels +
+  explanatory PR comment (**never closes**), and creates the
+  authoritative **`pymc-bot security verdict`** artifacts (check run +
+  commit status) on the PR head SHA — the fail-closed gate a
+  branch-protection rule or ruleset can require, because only trusted
+  code can create them.
+- **PRs that change nothing under `pymc-bot/` are never scanned** (no
+  other directory is ever touched) but still receive an explicit
+  successful `pymc-bot security verdict` ("not applicable") — so the
+  check can be required on every PR without blocking unrelated ones.
+
+Both workflows do real work **only when the PR changes files under
+`pymc-bot/`**; otherwise they pass without scanning anything, so PRs
+that don't touch `pymc-bot/` are unblocked.
 
 | Step | What it does |
 | ---- | ------------ |
@@ -143,32 +167,41 @@ otherwise it exits successfully without scanning anything.
 | Format validation | Validates the **entire `pymc-bot/` tree at the PR head** (not just changed files). |
 | ClamAV | Updates signatures with `freshclam` (must succeed — no stale signatures; the auto-started `clamav-freshclam` daemon is stopped first so it cannot lock the log), then scans **all changed `pymc-bot/` files plus every decoded string inside changed `.pymcbot` artifacts** with `--alert-encrypted` and hard bounds (`--max-scantime`, `--max-filesize`, `--max-files`, `--max-recursion`, step-level timeouts, file-count and byte caps). |
 | YARA | Downloads two pinned community rule sets — the **YARA-Forge `extended`** pack (release tag `20261129` of `YARAHQ/yara-forge`; release commit recorded in the workflow) plus **`Neo23x0/signature-base`** (pinned by full commit SHA) — compile-filters them with `yarac` (individual files that fail to compile are excluded; the run **fails closed** if fewer than 100 rule files survive or none download), and scans the same staged raw files and decoded `.pymcbot` strings offline with a `yara --timeout` bound. Catches obfuscated scripts, webshells, packers, exploit kits, and malware-family patterns that signature AV misses. **Any rule match is a blocking detection** — there is deliberately no rule allowlisting, so a false positive is resolved by maintainer review, never by silence. |
-| Behavior | **AST-based behavioral analysis** (`pymc-bot/tools/behavior_scan.py`) of every decoded source string: parses it with Python's `ast` module (never executes it) and flags process execution (`os.system`, `subprocess`, `pty`), dynamic code (`eval`/`exec`/`compile`/`__import__`/`importlib`), outbound networking (raw sockets, `urllib`, `requests`, `httpx`, FTP/Telnet/SSH clients, DNS resolution), unsafe deserialization (`pickle`/`marshal`), deobfuscation chains (`base64`→`exec`, `chr()` built strings, `getattr(__builtins__, …)`), destructive file operations (`shutil.rmtree`, mass deletion), credential/identity access (`os.environ`, keychains, `.ssh`/`.aws` files), and literal patterns in any language (download-pipe-shell one-liners, PowerShell `-enc`, raw-IP endpoints, tunneling tools). MEDIUM+ severity **blocks** by default (`--min-severity` tunes it); internal analyzer errors fail closed. |
+| Behavior | **Capability-catalog behavioral analysis** (`pymc-bot/tools/behavior_scan.py`) of every decoded source string. The analyzer never executes content. It combines (1) AST analysis of parseable Python (process execution, dynamic code, outbound networking, unsafe deserialization, deobfuscation chains, destructive file operations, credential/identity access), (2) literal/regex patterns for any language (download-pipe-shell one-liners, PowerShell `-enc`, raw-IP endpoints, tunneling tools), and (3) the **capability catalog** (`pymc-bot/tools/behavior_rules.py`): **391 curated capabilities** (dangerous APIs, offensive tools, credential/exe/path artifacts, exfiltration endpoints, persistence locations) deterministically expanded into **over 338,000 distinct detection patterns** — direct/quoted forms, path prefixes, Windows/Unix case renderings, and hex/base64/url-safe-base64/ROT13 encodings — each classified **HIGH**, **MEDIUM**, or **LOW**. The generated space is detected by `pymc-bot/tools/behavior_match.py` form-class matchers (bounded case-insensitive core regexes, `from M import A` / `getattr` / `__import__` / `import_module` shape parsing, and decode-then-rescan of encoded blobs); a regression test verifies **every generated pattern is detectable**. Severity semantics: **HIGH** = execution/exfiltration/credential theft/destructive; **MEDIUM** = review-worthy recon/env/dynamic-import/remote services; **LOW** = informational fingerprinting/screen/clipboard/audio (LOW never blocks alone at the default threshold). MEDIUM+ **blocks** by default (`--min-severity` tunes it); internal analyzer errors fail closed. |
 | Verdict | Aggregates all reports (`pymc-bot/tools/verdict.py`) and labels the PR accordingly — see the next section. |
 
 Fail-closed rule: any detection (ClamAV, YARA, or behavioral), any
 missing/invalid rule set, any unexpected scanner output, or any timeout
 **fails the check**. Nothing is silently skipped.
 
-### Verdict labels: malicious vs. review-required
+### Verdict labels: findings → human security review (never auto-closed)
 
 After every scan, the verdict step classifies the pull request and acts
-on it (`always()` — it also runs when a scan step failed):
+on it (`always()` — it also runs when a scan step failed). The
+pipeline **never closes a pull request and never labels one
+"malicious"**: scanner findings can be false positives, so only a human
+maintainer decides the outcome. The security *check* still fails
+(red job, fail closed), but the PR itself stays open.
 
 | Verdict | When | Actions |
 | ------- | ---- | ------- |
-| `malicious` | Any scanner reported a detection (ClamAV signature, YARA rule, or blocked behavior at/above the threshold) | Applies the **`malicious`** label, posts a comment listing what was flagged (sanitized rule names, signatures, and file paths), and **closes the pull request**. |
+| `security-review-required` | Any scanner reported a finding (ClamAV signature, YARA rule, or blocked behavior at/above the threshold) | Applies the **`security-review-required`** label (orange) and comments with what was flagged (sanitized rule names, signatures, and file paths only) plus an explicit note that **findings can be false positives** and that a maintainer security review decides the outcome. |
 | `review-required` | Every check ran and **no malicious behaviors found** | Applies the **`review-required`** label and comments that all scans passed and that **maintainer review is required** — a clean scan does not prove safety. The PR stays open. |
-| `format-invalid` | Only the submission-format validation failed | Comments that the format must be fixed; **not** closed, **not** labeled malicious. |
-| `infra-failure` | A check crashed, was skipped, or produced no usable report | Comments that no malware verdict was made and the checks must re-run. The job stays red (fail closed) and the PR stays open. |
+| `format-invalid` | Only the submission-format validation failed | Comments that the format must be fixed; **not** a security verdict, no label. |
+| `infra-failure` | A check crashed, was skipped, or produced no usable report | Comments that no security verdict was made and the checks must re-run. The job stays red (fail closed) and the PR stays open. |
 
-The labels are created on first use (`malicious` in dark red,
-`review-required` in yellow). Closing and labeling require minimal
-`pull-requests: write` / `issues: write` permissions; `contents` stays
-`read`, and no repository code or settings can be modified. All comment
+The labels are created on first use (`security-review-required` in
+orange, `review-required` in yellow).
+Labeling, commenting, and the authoritative check run are created only
+by the **trusted default-branch verdict workflow**, which holds minimal
+`pull-requests: write` / `issues: write` / `checks: write` permissions;
+`contents` stays `read`, and no repository code or settings can be
+modified. The scan workflow itself is strictly read-only. All comment
 text is built from **sanitized** values only (PR-controlled strings are
 restricted to a safe character set and length-capped, so they cannot
-inject markdown, links, or commands into comments). PRs that do not
+inject markdown, links, or commands into comments), and reports never
+contain source excerpts — only rule/signature names, severities, and
+safe file identifiers. PRs that do not
 touch `pymc-bot/` never receive a verdict, label, or comment.
 
 ### End-to-end verification (2026-11-29/30, observed on CI)
@@ -210,6 +243,43 @@ runner *downloading* scanner engines and pinned rule sets (ClamAV
 signatures via `freshclam`, YARA-Forge and signature-base rules). PR
 content never leaves GitHub's infrastructure.
 
+> **Note:** GitHub itself still hosts the public pull request and the
+> workflow logs. Everything the pipeline prints (JSON reports,
+> annotations) is visible to anyone who can see the repository — which
+> is exactly why reports are restricted to rule/signature names,
+> severities, and safe file identifiers, with no source excerpts and no
+> secret values.
+
+### Report hygiene
+
+Scanner reports and CI logs never contain plugin source excerpts,
+secret values, or text surrounding a match. Each finding is reported as
+exactly three fields: the rule or signature **name**, the **severity**,
+and the **safe file identifier** (repository path, optionally with a
+decoded-string index). This is enforced by construction in the tools
+and covered by regression tests.
+
+### Scanner limits (read before trusting a clean scan)
+
+- **Clean does not mean safe.** All of these are pattern- and
+  behavior-based detectors. They miss novel logic, subtle backdoors,
+  logic bombs, and anything crafted to avoid known patterns. Human
+  review is always required (`review-required` on every clean PR).
+- **Behavioral analysis is Python-first.** The AST analyzer
+  (`behavior_scan.py`) understands Python source deeply; for **Rust,
+  C, and other non-Python languages** it applies the literal/regex
+  patterns and the capability catalog (whose token/phrase/encoded
+  signatures are language-agnostic), but it cannot parse
+  non-Python control flow, which is substantially weaker coverage.
+  Prefer submitting Python source; treat non-Python submissions with
+  extra manual scrutiny.
+- **Signatures only catch known things.** ClamAV and YARA reflect
+  their rule sets' coverage (and YARA community rules can also produce
+  false positives — that is why findings trigger review, not closure).
+- **Decoded-string scanning is only as good as the JSON structure.**
+  Source hidden in unusual encodings inside strings (beyond what the
+  format allows) could evade the literal patterns.
+
 ## 7. Repository setup (required once)
 
 **No secret is needed** — the pipeline is fully local and touches no
@@ -228,22 +298,43 @@ required check would leave unmatched PRs mergeable forever):
 2. Enable **Require status checks to pass before merging**, and add:
 
    ```
-   pymc-bot plugin checks / pymc-bot format validation & antivirus checks
+   pymc-bot security verdict
    ```
 
-   (the workflow name `/` job name as it appears on the PR Checks page).
-   The underlying required-check *context* is the job name
-   `pymc-bot format validation & antivirus checks` — use exactly that
-   string when configuring via the REST API.
+   That is the context of the **authoritative verdict artifacts** (a
+   check run and a commit status, both created by the trusted
+   default-branch workflow `pymc-bot-verdict.yml`). The commit status is
+   the reliable required-check signal (statuses are not part of check
+   suites). The PR-facing scan check
+   `pymc-bot format validation & antivirus checks` is optional to
+   require as well; the verdict workflow re-runs the full scan set, so
+   the verdict alone is sufficient.
 3. Recommended companions: **Require a pull request before merging**
    (≥1 approval), **block force pushes and deletions**, and optionally a
    `CODEOWNERS` entry such as `pymc-bot/ @codero-sus` so submissions need
    an owner review.
+4. Recommended hardening: **Settings → Actions → General → Workflow
+   permissions → Read repository contents** (read-only default
+   GITHUB_TOKEN). This caps PR-triggered workflows' tokens at read-only,
+   so a malicious PR cannot use its (PR-editable) workflow to forge
+   check runs or commit statuses.
 
 With this in place: PRs touching `pymc-bot/` must pass validation,
-ClamAV, YARA, and behavioral analysis; PRs touching only other
-directories still run the workflow but pass immediately (nothing is
-scanned).
+ClamAV, YARA, and behavioral analysis — the verdict artifacts are
+created by trusted code only after those scans succeed or a human-review
+verdict is recorded (findings fail the gate; only humans approve the
+PR). PRs touching only other directories are never scanned and receive
+an explicit passing `pymc-bot security verdict` ("not applicable"), so
+requiring the check globally never blocks unrelated PRs. Stale verdicts
+(PR moved on since the scan) are skipped and re-reported by the fresh
+run; a verdict is published only for the PR's exact current head.
+
+**Residual risks to know about:** (1) if an admin grants PR workflows
+write-level default GITHUB_TOKEN permissions, a PR-editable workflow
+could forge same-named check runs/statuses — that is why the read-only
+default (step 4) is recommended; (2) fork PRs whose workflows are
+awaiting maintainer approval report no check and stay blocked until
+approved (fail closed).
 
 ## 9. Running the tools locally
 
@@ -262,6 +353,9 @@ python3 pymc-bot/tools/yara_scan.py --mode local-dir --dir . --rules-dir /tmp/ya
 
 # Behavioral analysis (pure stdlib; fully offline)
 python3 pymc-bot/tools/behavior_scan.py --mode local-dir --dir .
+
+# Capability-catalog stats (capabilities + generated pattern count, JSON)
+python3 pymc-bot/tools/behavior_rules.py
 
 # Test suite (no dependencies; mocked ClamAV/YARA)
 python3 -m unittest discover -s pymc-bot/tests -v

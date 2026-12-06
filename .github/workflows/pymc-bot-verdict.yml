@@ -1,0 +1,355 @@
+# Trusted verdict for the pymc-bot security pipeline (never closes PRs).
+#
+# GitHub Actions blocks the `pull_request_target` event by default in
+# public repositories (since 2026-12-02). The pipeline is therefore
+# split in two:
+# - pymc-bot-check.yml runs on `pull_request` (read-only; its file comes
+#   from the PR) and performs the scans as a fast, PR-facing check.
+# - THIS workflow runs on `workflow_run`: its file always comes from the
+#   repository's default branch, so a PR can never weaken it. It re-runs
+#   the full scan set with trusted default-branch tooling, then posts
+#   the verdict: labels + explanatory PR comment (never closes) and the
+#   authoritative `pymc-bot security verdict` artifacts (check run +
+#   commit status) on the exact current PR head SHA. They are the
+#   fail-closed gate a branch-protection rule or ruleset can require:
+#   they are created only by trusted code, so a PR cannot fake them by
+#   editing its own workflow.
+# - PRs that change nothing under pymc-bot/ are never scanned (other
+#   directories are out of scope) and receive an explicit successful
+#   `pymc-bot security verdict` check run + commit status, so the check
+#   can be required on every pull request without blocking unrelated
+#   ones.
+#
+# Security model:
+# - Only trusted default-branch code runs with write permissions. The
+#   job checks out the default-branch commit and NEVER checks out the
+#   PR head.
+# - The exact PR head is fetched as Git objects and read with
+#   `git ls-tree` / `git cat-file` as inert data: PR content is never
+#   executed, installed, or written to a working tree.
+# - The triggering run's SHA (the PR's merge-commit SHA for
+#   pull_request runs) must still match the PR's current head or merge
+#   commit; stale results are skipped (a fresh run re-reports).
+# - The fetched head SHA is re-verified after fetch (fail closed).
+# - Actions are pinned by full commit SHA.
+# - Reports never contain source excerpts; only rule/signature names,
+#   severities, and safe file identifiers reach PR comments.
+# - Any failure (detection, missing report, timeout, unmappable run)
+#   fails closed: the job goes red and/or the authoritative check run
+#   is marked failed. The PR is never closed and never labeled
+#   "malicious" — findings can be false positives; humans decide.
+
+name: pymc-bot security verdict
+
+on:
+  workflow_run:
+    workflows: ["pymc-bot plugin checks"]
+    types: [completed]
+
+permissions:
+  contents: read
+  # Write grants are needed only for the verdict notifications and the
+  # authoritative artifacts (labels, PR comment, check run, commit
+  # status). Only trusted default-branch code runs with these
+  # permissions; PR content is data, never code.
+  pull-requests: write
+  issues: write
+  checks: write
+  statuses: write
+
+concurrency:
+  group: pymc-bot-verdict-${{ github.event.workflow_run.id }}
+  cancel-in-progress: false
+
+jobs:
+  verdict:
+    name: pymc-bot security verdict (trusted)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out trusted default-branch tooling
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          # For workflow_run events this is the default-branch commit:
+          # trusted tooling, never PR content.
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.11'
+
+      - name: Resolve the scanned pull request and head (fail closed)
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          # The event JSON is passed as an env var and parsed with jq;
+          # PR-controlled text is data and never reaches a command line.
+          EVENT_JSON: ${{ toJSON(github.event.workflow_run) }}
+        run: |
+          set -euo pipefail
+          # For pull_request-triggered runs, the run's head SHA is the
+          # PR's merge-commit SHA (refs/pull/N/merge), not the PR head.
+          # It is set by GitHub, so a PR cannot forge it.
+          RUN_SHA="$(printf '%s' "$EVENT_JSON" | jq -r '.head_sha // empty')"
+          [[ "$RUN_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::unexpected workflow_run head SHA format"; exit 1; }
+          # Same-repo PRs: the event payload lists the pull request.
+          PR_NUMBER="$(printf '%s' "$EVENT_JSON" | jq -r '.pull_requests[0].number // empty')"
+          if [ -z "$PR_NUMBER" ]; then
+            # Fork PRs: pull_requests is empty. Map via the run's head
+            # repository + branch (works even when the fork disappears,
+            # because both fields come from the trusted event payload).
+            FORK_OWNER="$(printf '%s' "$EVENT_JSON" | jq -r '.head_repository.owner.login // empty')"
+            HEAD_BRANCH="$(printf '%s' "$EVENT_JSON" | jq -r '.head_branch // empty')"
+            if [ -n "$FORK_OWNER" ] && [ -n "$HEAD_BRANCH" ]; then
+              PR_NUMBER="$(gh api "repos/$REPO/pulls?head=$FORK_OWNER:$HEAD_BRANCH&state=open" \
+                --jq "[.[] | select(.head.sha == \"$RUN_SHA\" or .merge_commit_sha == \"$RUN_SHA\")][0].number // empty" || true)"
+            fi
+          fi
+          if [ -z "$PR_NUMBER" ]; then
+            # Last resort: an open PR whose head commit is the scanned
+            # SHA (head-SHA semantics; finds PRs from forks as well).
+            PR_NUMBER="$(gh pr list --repo "$REPO" --state open \
+              --json number,headRefOid \
+              --jq ".[] | select(.headRefOid == \"$RUN_SHA\") | .number" | head -n1 || true)"
+          fi
+          if [ -z "$PR_NUMBER" ]; then
+            echo "::error::could not map the triggering run to a pull request; failing closed"
+            exit 1
+          fi
+          PR_JSON="$(gh api "repos/$REPO/pulls/$PR_NUMBER")"
+          PR_HEAD="$(printf '%s' "$PR_JSON" | jq -r '.head.sha')"
+          PR_BASE="$(printf '%s' "$PR_JSON" | jq -r '.base.sha')"
+          MERGE_SHA="$(printf '%s' "$PR_JSON" | jq -r '.merge_commit_sha // ""')"
+          [[ "$PR_HEAD" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::unexpected PR head SHA format"; exit 1; }
+          [[ "$PR_BASE" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::unexpected PR base SHA format"; exit 1; }
+          # Stale check: the scanned SHA must be the PR's current head
+          # commit or its current merge commit. Otherwise the PR moved
+          # on since the scan; skip (a fresh run re-reports the new
+          # head) rather than verdicting a superseded commit.
+          if [ "$RUN_SHA" != "$PR_HEAD" ] && [ "$RUN_SHA" != "$MERGE_SHA" ]; then
+            echo "The pull request moved on since the scan run; skipping the stale verdict (a fresh run will re-report)."
+            echo "skip=stale" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "pr_number=$PR_NUMBER" >> "$GITHUB_OUTPUT"
+          echo "head_sha=$PR_HEAD" >> "$GITHUB_OUTPUT"
+          echo "base_sha=$PR_BASE" >> "$GITHUB_OUTPUT"
+
+      - name: Fetch the exact PR head as inert Git objects and list changed pymc-bot/ files
+        id: changes
+        if: ${{ steps.resolve.outputs.head_sha != '' }}
+        env:
+          HEAD_SHA: ${{ steps.resolve.outputs.head_sha }}
+          BASE_SHA: ${{ steps.resolve.outputs.base_sha }}
+          PR_NUMBER: ${{ steps.resolve.outputs.pr_number }}
+        run: |
+          set -euo pipefail
+          [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::unexpected head SHA format"; exit 1; }
+          [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::unexpected base SHA format"; exit 1; }
+          git fetch --no-tags --no-recurse-submodules --depth=1 origin \
+            "+refs/pull/${PR_NUMBER}/head:refs/remotes/pr-head"
+          FETCHED="$(git rev-parse 'refs/remotes/pr-head^{commit}')"
+          if [ "$FETCHED" != "$HEAD_SHA" ]; then
+            echo "::error::The fetched PR head does not match the scanned SHA; failing closed."
+            exit 1
+          fi
+          git diff --name-only -z "$BASE_SHA" "$HEAD_SHA" -- pymc-bot/ > /tmp/pymc-bot-changed.z
+          jq -Rs 'split("\u0000") | map(select(length > 0))' < /tmp/pymc-bot-changed.z > /tmp/pymc-bot-changed.json
+          COUNT="$(jq 'length' < /tmp/pymc-bot-changed.json)"
+          echo "count=$COUNT" >> "$GITHUB_OUTPUT"
+          echo "Changed pymc-bot/ files: $COUNT"
+          if [ "$COUNT" -eq 0 ]; then
+            echo "This pull request does not touch pymc-bot/; no verdict is posted and the PR stays unblocked."
+          fi
+
+      - name: Verdict — not applicable (no pymc-bot/ changes; nothing scanned)
+        if: ${{ steps.resolve.outputs.head_sha != '' && steps.changes.outputs.count == '0' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # PRs that do not touch pymc-bot/ are never scanned, but they
+          # still receive the explicit successful authoritative check
+          # (check run + commit status), so the check can be required
+          # globally without blocking unrelated PRs.
+          python3 pymc-bot/tools/verdict.py \
+            --not-applicable \
+            --repo "${{ github.repository }}" \
+            --head-sha "${{ steps.resolve.outputs.head_sha }}" \
+            --check-run-name "pymc-bot security verdict" \
+            --execute
+
+      - name: Validate pymc-bot submission format at the PR head
+        if: ${{ steps.resolve.outputs.head_sha != '' && steps.changes.outputs.count != '0' }}
+        run: |
+          set -uo pipefail
+          rc=0
+          output="$(python3 pymc-bot/tools/validate.py \
+            --mode git-tree --repo . --ref "${{ steps.resolve.outputs.head_sha }}")" || rc=$?
+          printf '%s\n' "$output" | tee /tmp/report-validate.json
+          exit "$rc"
+
+      - name: Install ClamAV and YARA
+        if: ${{ steps.resolve.outputs.head_sha != '' && steps.changes.outputs.count != '0' }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -yq --no-install-recommends clamav yara
+
+      - name: Update ClamAV signatures (fail closed on failure)
+        if: ${{ steps.resolve.outputs.head_sha != '' && steps.changes.outputs.count != '0' }}
+        run: |
+          set -uo pipefail
+          # apt installing clamav auto-starts the clamav-freshclam daemon,
+          # which locks /var/log/clamav/freshclam.log and makes any manual
+          # freshclam run die instantly ("Failed to lock the log file").
+          # Stop the daemon and use a dedicated log file for this run.
+          sudo systemctl stop clamav-freshclam 2>/dev/null || true
+          sudo systemctl disable clamav-freshclam 2>/dev/null || true
+          # Debian's shipped config contains an "Example" directive that makes
+          # freshclam exit 2 until it is removed; ensure a usable config exists.
+          if [ ! -f /etc/clamav/freshclam.conf ] && [ -f /etc/clamav/freshclam.conf.sample ]; then
+            sudo install -m 644 /etc/clamav/freshclam.conf.sample /etc/clamav/freshclam.conf
+          fi
+          sudo sed -i 's/^[[:space:]]*Example[[:space:]]*$/# Example/' /etc/clamav/freshclam.conf || true
+          ok=""
+          for attempt in 1 2 3; do
+            if sudo freshclam --stdout --log=/tmp/freshclam-cli.log 2>&1 | tee /tmp/freshclam.log; then
+              ok="yes"
+              break
+            fi
+            echo "::warning::freshclam signature update attempt ${attempt}/3 failed"
+            sleep 10
+          done
+          if [ -z "$ok" ]; then
+            echo "::error::freshclam could not update the signature database; failing closed. Last output:"
+            tail -5 /tmp/freshclam.log | cut -c1-160 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            exit 1
+          fi
+
+      - name: Download pinned YARA community rules (fail closed)
+        if: ${{ steps.resolve.outputs.head_sha != '' && steps.changes.outputs.count != '0' }}
+        run: |
+          set -uo pipefail
+          mkdir -p /tmp/yara-rules /tmp/yara-broken
+          # YARA-Forge "extended" pack: broader community coverage than the
+          # core pack (more signatures, acceptable false-positive profile).
+          # Pinned to the immutable release tag 20261129 (release commit
+          # c6f27c4c2f767758efc7f6dfa6eb1fac9bc0127a, YARAHQ/yara-forge).
+          curl --fail --silent --show-error --max-time 240 --retry 2 --location \
+            -o /tmp/yara-forge-extended.zip \
+            "https://github.com/YARAHQ/yara-forge/releases/download/20261129/yara-forge-rules-extended.zip"
+          python3 -m zipfile -e /tmp/yara-forge-extended.zip /tmp/yara-rules/
+          # Neo23x0/signature-base: long-established extra YARA signatures
+          # (webshells, packers, exploit kits). Pinned by full commit SHA.
+          curl --fail --silent --show-error --max-time 240 --retry 2 --location \
+            -o /tmp/signature-base.tar.gz \
+            "https://codeload.github.com/Neo23x0/signature-base/tar.gz/a09dc48ba4078e10d725169e860ef6a7fa598d79"
+          mkdir -p /tmp/signature-base
+          tar -xzf /tmp/signature-base.tar.gz -C /tmp/signature-base \
+            --strip-components=1
+          find /tmp/signature-base -type f \( -name '*.yar' -o -name '*.yara' \) \
+            -exec cp {} /tmp/yara-rules/ \;
+          # Compile-filter: exclude only individual rule files that fail to
+          # compile (module gaps, version quirks) so one incompatible rule
+          # cannot disable the whole pack — while still failing closed if
+          # the surviving set collapses below a floor.
+          total=0; ok=0
+          while IFS= read -r rule; do
+            total=$((total + 1))
+            if yarac "$rule" /tmp/compiled-test.yarc >/dev/null 2>&1; then
+              ok=$((ok + 1))
+            else
+              mv "$rule" /tmp/yara-broken/
+            fi
+          done < <(find /tmp/yara-rules -type f \( -name '*.yar' -o -name '*.yara' \) | sort)
+          echo "yara rule files: ${ok} usable of ${total} total"
+          if [ "$total" -eq 0 ] || [ "$ok" -eq 0 ]; then
+            echo "::error::no usable YARA rules after download/compile; failing closed"
+            exit 1
+          fi
+          if [ "$ok" -lt 100 ]; then
+            echo "::error::only ${ok} YARA rule files survived compile filtering (floor: 100); failing closed"
+            exit 1
+          fi
+
+      - name: YARA scan of changed pymc-bot/ files and decoded .pymcbot sources
+        if: ${{ steps.resolve.outputs.head_sha != '' && steps.changes.outputs.count != '0' }}
+        run: |
+          set -uo pipefail
+          rc=0
+          output="$(python3 pymc-bot/tools/yara_scan.py \
+            --mode git-tree --repo . --ref "${{ steps.resolve.outputs.head_sha }}" \
+            --changed /tmp/pymc-bot-changed.json \
+            --rules-dir /tmp/yara-rules \
+            --scan-timeout 300)" || rc=$?
+          printf '%s\n' "$output" | tee /tmp/report-yara.json
+          if [ "$rc" -ne 0 ]; then
+            printf '%s\n' "$output" | jq -r '.errors[]? | "::error::" + (.[0:160])' || true
+            printf '%s\n' "$output" | jq -r '.matches[]? | "::error::YARA match " + .rule + " in " + .file' || true
+            exit "$rc"
+          fi
+
+      - name: ClamAV scan of changed pymc-bot/ files and decoded .pymcbot sources
+        if: ${{ steps.resolve.outputs.head_sha != '' && steps.changes.outputs.count != '0' }}
+        run: |
+          set -uo pipefail
+          rc=0
+          output="$(python3 pymc-bot/tools/clamav_scan.py \
+            --mode git-tree --repo . --ref "${{ steps.resolve.outputs.head_sha }}" \
+            --changed /tmp/pymc-bot-changed.json \
+            --skip-freshclam --database /var/lib/clamav)" || rc=$?
+          printf '%s\n' "$output" | tee /tmp/report-clamav.json
+          if [ "$rc" -ne 0 ]; then
+            printf '%s\n' "$output" | jq -r '.errors[]? | "::error::" + (.[0:160])' || true
+            printf '%s\n' "$output" | jq -r '.detections[]? | "::error::" + ((.file // "?") + " flagged " + (.signature // "?"))' || true
+            exit "$rc"
+          fi
+
+      - name: Behavioral analysis of plugin source (local AST, fail closed)
+        if: ${{ steps.resolve.outputs.head_sha != '' && steps.changes.outputs.count != '0' }}
+        run: |
+          set -uo pipefail
+          rc=0
+          output="$(python3 pymc-bot/tools/behavior_scan.py \
+            --mode git-tree --repo . --ref "${{ steps.resolve.outputs.head_sha }}" \
+            --changed /tmp/pymc-bot-changed.json \
+            --min-severity MEDIUM)" || rc=$?
+          printf '%s\n' "$output" | tee /tmp/report-behavior.json
+          if [ "$rc" -ne 0 ]; then
+            printf '%s\n' "$output" | jq -r '.errors[]? | "::error::" + (.[0:160])' || true
+            printf '%s\n' "$output" | jq -r '.hits[]? | "::error::behavior " + .rule + " (" + .severity + ") in " + .file' || true
+            exit "$rc"
+          fi
+
+      - name: Verdict — label the PR for human security review and publish the authoritative check run
+        if: ${{ always() && steps.resolve.outputs.head_sha != '' && steps.changes.outputs.count != '0' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ steps.resolve.outputs.pr_number }}
+        run: |
+          set -uo pipefail
+          verdict_json="$(python3 pymc-bot/tools/verdict.py \
+            --validate /tmp/report-validate.json \
+            --clamav /tmp/report-clamav.json \
+            --yara /tmp/report-yara.json \
+            --behavior /tmp/report-behavior.json \
+            --pr-number "$PR_NUMBER" \
+            --repo "${{ github.repository }}" \
+            --head-sha "${{ steps.resolve.outputs.head_sha }}" \
+            --check-run-name "pymc-bot security verdict" \
+            --execute)"
+          printf '%s\n' "$verdict_json"
+          # Fail closed: the trusted verdict job is red unless every
+          # check ran and nothing was found (the PR-facing signal is the
+          # authoritative check run; this redness is an extra safeguard).
+          if ! printf '%s\n' "$verdict_json" | jq -e '.verdict == "review-required"' >/dev/null; then
+            exit 1
+          fi
