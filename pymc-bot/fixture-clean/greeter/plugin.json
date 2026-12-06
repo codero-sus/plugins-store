@@ -1,0 +1,1 @@
+{"id":"greeter","name":"Greeter","description":"Inert verification fixture.","version":"1.0.0","publisher":"fixture-clean","license":"MIT","artifact":"greeter.pymcbot","sha256":"1037dab20fd265dc4a5128f09270b15619052cd06b26052ecd187c1789914941","dependencies":[{"type":"application","id":"pymc-bot","version":">=1.0.0"}]}
